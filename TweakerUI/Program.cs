@@ -1,5 +1,7 @@
 ﻿using System;
+
 using Avalonia;
+
 using AudiosurfInterface.Bridge;
 using TweakerUI.Core;
 
@@ -13,6 +15,9 @@ namespace TweakerUI
         [STAThread]
         public static void Main(string[] args)
         {
+            if (UpdateProcess.TryRunWorker(args))
+                return;
+
             // Before anything else on purpose: every Tweaker service starts later than this (the
             // bridge subprocess included - AudiosurfHandle is a lazy singleton first touched in
             // MainWindowViewModel's constructor), so a second instance bails out having spawned
@@ -32,7 +37,12 @@ namespace TweakerUI
 
             try
             {
+                if (UpdateProcess.StartPending())
+                    return;
+
                 BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+
+                UpdateProcess.StartPending();
             }
             finally
             {

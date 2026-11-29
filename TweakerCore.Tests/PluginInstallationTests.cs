@@ -4,7 +4,11 @@ namespace TweakerCore.Tests
     using System;
     using System.IO;
     using System.Linq;
+    using System.Text.Json;
+
     using TweakerCore.PluginInstall;
+    using TweakerCore.Scripting;
+    using TweakerCore.Skyboxes;
 
     /// <summary>
     /// The table in Docs/Internal/plugin-offline-mode.md §6.3, one test per row, plus the rules around it:
@@ -17,6 +21,8 @@ namespace TweakerCore.Tests
     public class PluginInstallationTests
     {
         private const string ScriptPath = "TweakerStuff/Scripts/puzzlepro_hud.lua";
+
+        private const string BundledScriptPath = "TweakerStuff/Scripts/puzzlepro_hud (bundled).lua";
 
         private string _root;
         private string _engine;
@@ -76,40 +82,68 @@ namespace TweakerCore.Tests
         }
 
         [Test]
-        public void Install_ShippedFileEditedByUser_KeepsTheirVersionAsOld()
+        public void NeedsUpdate_LocalScriptEditAloneDoesNotTriggerAStartupUpdate()
         {
+            PluginInstallation.Install(_engine, _payload);
+            WriteInstalled(ScriptPath, "-- local changes");
+
+            Assert.That(PluginInstallation.NeedsUpdate(_engine, _payload), Is.False);
+            Assert.That(File.Exists(InstalledPath(BundledScriptPath)), Is.False);
+        }
+
+        [Test]
+        public void Install_EditedScript_KeepsItsNameAndAddsDisabledBundledPair()
+        {
+            WritePayload(ScriptPath + ".map", "map v1");
             PluginInstallation.Install(_engine, _payload);
             WriteInstalled(ScriptPath, "-- my own tweaks");
             WritePayload(ScriptPath, "-- shipped script v2");
+            WritePayload(ScriptPath + ".map", "map v2");
 
             var report = PluginInstallation.Install(_engine, _payload);
 
             Assert.That(report.Success, Is.True);
-            Assert.That(report.Updated, Is.Empty);
-            Assert.That(report.UpdatedWithBackup.Count, Is.EqualTo(1));
-            Assert.That(report.UpdatedWithBackup[0].RelativePath, Is.EqualTo(ScriptPath));
-            Assert.That(report.UpdatedWithBackup[0].BackupFileName, Is.EqualTo("puzzlepro_hud.lua.old"));
+            Assert.That(report.InstalledAlongside.Single(), Is.EqualTo(new PluginContentVariant(ScriptPath, BundledScriptPath)));
+            Assert.That(InstalledText(ScriptPath), Is.EqualTo("-- my own tweaks"));
+            Assert.That(InstalledText(ScriptPath + ".map"), Is.EqualTo("map v1"));
+            Assert.That(InstalledText(BundledScriptPath), Is.EqualTo("-- shipped script v2"));
+            Assert.That(InstalledText(BundledScriptPath + ".map"), Is.EqualTo("map v2"));
+            Assert.That(ScriptsConfig.Load(_engine).IsEnabled(Path.GetFileName(BundledScriptPath)), Is.False);
+            Assert.That(ScriptsConfig.Load(_engine).IsEnabled(Path.GetFileName(ScriptPath)), Is.True);
+            Assert.That(PluginInstallation.NeedsUpdate(_engine, _payload), Is.False);
 
-            Assert.That(InstalledText(ScriptPath), Is.EqualTo("-- shipped script v2"));
-            Assert.That(File.ReadAllText(InstalledPath(ScriptPath) + ".old"), Is.EqualTo("-- my own tweaks"));
+            File.Delete(InstalledPath(BundledScriptPath));
+
+            var missing = GameScripts.Scan(_engine, _payload).Single(script => script.IsMissing);
+
+            Assert.That(missing.FileName, Is.EqualTo(Path.GetFileName(BundledScriptPath)));
+            Assert.That(PluginInstallation.RestoreScripts(_engine, _payload, new[] { missing.FileName }).Success, Is.True);
+            Assert.That(InstalledText(BundledScriptPath), Is.EqualTo("-- shipped script v2"));
+            Assert.That(InstalledText(ScriptPath), Is.EqualTo("-- my own tweaks"));
         }
 
         [Test]
-        public void Install_BackupNameAlreadyTaken_NumbersTheNextOne()
+        public void Install_EditedBundledVariant_NumbersTheNextOneAndReusesIt()
         {
             PluginInstallation.Install(_engine, _payload);
             WriteInstalled(ScriptPath, "-- edit one");
             WritePayload(ScriptPath, "-- shipped script v2");
             PluginInstallation.Install(_engine, _payload);
 
-            WriteInstalled(ScriptPath, "-- edit two");
+            WriteInstalled(BundledScriptPath, "-- edit two");
             WritePayload(ScriptPath, "-- shipped script v3");
+
             var report = PluginInstallation.Install(_engine, _payload);
 
-            Assert.That(report.UpdatedWithBackup[0].BackupFileName, Is.EqualTo("puzzlepro_hud.lua.old.2"));
-            Assert.That(File.ReadAllText(InstalledPath(ScriptPath) + ".old"), Is.EqualTo("-- edit one"));
-            Assert.That(File.ReadAllText(InstalledPath(ScriptPath) + ".old.2"), Is.EqualTo("-- edit two"));
-            Assert.That(InstalledText(ScriptPath), Is.EqualTo("-- shipped script v3"));
+            var next = "TweakerStuff/Scripts/puzzlepro_hud (bundled 2).lua";
+            Assert.That(report.InstalledAlongside.Single().BundledPath, Is.EqualTo(next));
+            Assert.That(InstalledText(ScriptPath), Is.EqualTo("-- edit one"));
+            Assert.That(InstalledText(BundledScriptPath), Is.EqualTo("-- edit two"));
+
+            WritePayload(ScriptPath, "-- shipped script v4");
+
+            Assert.That(PluginInstallation.Install(_engine, _payload).InstalledAlongside, Is.Empty);
+            Assert.That(InstalledText(next), Is.EqualTo("-- shipped script v4"));
         }
 
         [Test]
@@ -124,6 +158,7 @@ namespace TweakerCore.Tests
             Assert.That(report.SkippedDeleted, Does.Contain(ScriptPath));
             Assert.That(File.Exists(InstalledPath(ScriptPath)), Is.False);
 
+            Assert.That(PluginInstallation.MissingBundledContent(_engine, _payload), Is.EquivalentTo(new[] { ScriptPath }));
             // Still remembered, so the next update leaves it alone as well rather than treating it as new.
             var manifest = PluginDeployManifest.Load(_engine);
             Assert.That(manifest.Files.ContainsKey(ScriptPath), Is.True);
@@ -150,12 +185,9 @@ namespace TweakerCore.Tests
             WriteInstalled(ScriptPath, "-- a script of my own that happens to share the name");
 
             var report = PluginInstallation.Install(_engine, _payload);
-
-            Assert.That(report.UpdatedWithBackup.Count, Is.EqualTo(1));
-            Assert.That(report.UpdatedWithBackup[0].RelativePath, Is.EqualTo(ScriptPath));
-            Assert.That(File.ReadAllText(InstalledPath(ScriptPath) + ".old"),
-                Is.EqualTo("-- a script of my own that happens to share the name"));
-            Assert.That(InstalledText(ScriptPath), Is.EqualTo("-- shipped script v1"));
+            Assert.That(report.InstalledAlongside.Single().BundledPath, Is.EqualTo(BundledScriptPath));
+            Assert.That(InstalledText(ScriptPath), Is.EqualTo("-- a script of my own that happens to share the name"));
+            Assert.That(InstalledText(BundledScriptPath), Is.EqualTo("-- shipped script v1"));
         }
 
         [Test]
@@ -221,23 +253,102 @@ namespace TweakerCore.Tests
             WritePayload(ScriptPath, "-- shipped script v2");
 
             var report = PluginInstallation.Install(_engine, _payload);
-
-            Assert.That(report.UpdatedWithBackup.Count, Is.EqualTo(1));
-            Assert.That(File.ReadAllText(InstalledPath(ScriptPath) + ".old"), Is.EqualTo("-- shipped script v1"));
+            Assert.That(report.InstalledAlongside.Single().BundledPath, Is.EqualTo(BundledScriptPath));
+            Assert.That(InstalledText(ScriptPath), Is.EqualTo("-- shipped script v1"));
         }
 
         [Test]
         public void Install_CorruptManifest_IsTreatedAsNoManifest()
         {
             PluginInstallation.Install(_engine, _payload);
-            File.WriteAllText(PluginDeployManifest.PathFor(_engine), "{ this is not json");
+
+            var path = PluginDeployManifest.PathFor(_engine);
+            File.WriteAllText(path, "{ this is not json");
             WritePayload(ScriptPath, "-- shipped script v2");
+
+            string context = null;
+            Exception error = null;
+
+            void RecordWarning(string message, Exception exception)
+            {
+                context = message;
+                error = exception;
+            }
+
+            PluginDeployManifest.LoadWarning += RecordWarning;
+
+            try
+            {
+                var report = PluginInstallation.Install(_engine, _payload);
+
+                Assert.That(report.Success, Is.True);
+                Assert.That(report.InstalledAlongside.Single().BundledPath, Is.EqualTo(BundledScriptPath));
+                Assert.That(PluginDeployManifest.Load(_engine).Files.ContainsKey(BundledScriptPath), Is.True);
+                Assert.That(context, Does.Contain(path));
+                Assert.That(error, Is.InstanceOf<JsonException>());
+            }
+            finally
+            {
+                PluginDeployManifest.LoadWarning -= RecordWarning;
+            }
+        }
+
+        [Test]
+        public void Load_InvalidVariantReportsThePathAndReason()
+        {
+            var manifest = new PluginDeployManifest();
+            var invalidVariant = "TweakerStuff/Scripts/CON.lua";
+            manifest.Variants[ScriptPath] = invalidVariant;
+            manifest.Save(_engine);
+
+            string context = null;
+            Exception error = null;
+
+            void RecordWarning(string message, Exception exception)
+            {
+                context = message;
+                error = exception;
+            }
+
+            PluginDeployManifest.LoadWarning += RecordWarning;
+
+            try
+            {
+                var loaded = PluginDeployManifest.Load(_engine);
+
+                Assert.That(loaded.Exists, Is.True);
+                Assert.That(loaded.Variants, Is.Empty);
+                Assert.That(context, Does.Contain(PluginDeployManifest.PathFor(_engine)));
+                Assert.That(error?.Message, Does.Contain(invalidVariant));
+            }
+            finally
+            {
+                PluginDeployManifest.LoadWarning -= RecordWarning;
+            }
+        }
+
+        [Test]
+        public void Install_EditedSkyDirectory_KeepsAllOfTheLocalPackageTogether()
+        {
+            var sky = SkyPaths.SkyboxesRelativeFolder + "Canvas.sky";
+            var bundled = SkyPaths.SkyboxesRelativeFolder + "Canvas (bundled).sky";
+
+            WritePayload(sky + "/Config.json", "config one");
+            WritePayload(sky + "/shaders/sky.hlsl", "shader one");
+            PluginInstallation.Install(_engine, _payload);
+
+            WriteInstalled(sky + "/shaders/sky.hlsl", "local shader");
+            WritePayload(sky + "/Config.json", "config two");
+            WritePayload(sky + "/shaders/sky.hlsl", "shader two");
 
             var report = PluginInstallation.Install(_engine, _payload);
 
             Assert.That(report.Success, Is.True);
-            Assert.That(report.UpdatedWithBackup.Count, Is.EqualTo(1));
-            Assert.That(PluginDeployManifest.Load(_engine).Files.ContainsKey(ScriptPath), Is.True);
+            Assert.That(report.InstalledAlongside.Single().BundledPath, Is.EqualTo(bundled));
+            Assert.That(InstalledText(sky + "/Config.json"), Is.EqualTo("config one"));
+            Assert.That(InstalledText(sky + "/shaders/sky.hlsl"), Is.EqualTo("local shader"));
+            Assert.That(InstalledText(bundled + "/Config.json"), Is.EqualTo("config two"));
+            Assert.That(InstalledText(bundled + "/shaders/sky.hlsl"), Is.EqualTo("shader two"));
         }
 
         [Test]

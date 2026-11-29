@@ -120,6 +120,8 @@ namespace TweakerUI.ViewModels
         /// </summary>
         public void Dispose()
         {
+            SettingsVM.CancelUpdate();
+
             // Before anything tears the bridge down: HOST_DISCONNECT has to travel through it, and a plugin
             // that misses it sits in the game for another second before its own watchdog notices (§5.1).
             OverlayHelper.Disconnect();
@@ -131,6 +133,8 @@ namespace TweakerUI.ViewModels
             ScriptsVM.Dispose();
             ScriptDevVM.Dispose();
             SkyboxesVM.Dispose();
+
+            _asHandle.Dispose();
         }
 
         private void OnAudiosurfStateChanged(object sender, EventArgs e)

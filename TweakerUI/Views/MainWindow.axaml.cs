@@ -1,7 +1,9 @@
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+
 using TweakerUI.Core;
+using TweakerUI.ViewModels;
 
 namespace TweakerUI.Views
 {
@@ -17,13 +19,16 @@ namespace TweakerUI.Views
             Opened += OnOpened;
         }
 
-        private void OnOpened(object sender, System.EventArgs e)
+        private async void OnOpened(object sender, System.EventArgs e)
         {
             ApplicationNotificationManager.Manager.Attach(this);
 
             // From here rather than from MainWindowViewModel's constructor: an update may have to ask the user
             // to close the game (plugin-offline-mode.md §6.4), and that dialog needs a window to own.
-            _ = PluginService.SyncOnStartupAsync();
+            await PluginService.SyncOnStartupAsync();
+
+            if (DataContext is MainWindowViewModel model)
+                await model.SettingsVM.StartUpdatesAsync();
         }
 
         private void OnTitleBarPointerPressed(object sender, PointerPressedEventArgs e)

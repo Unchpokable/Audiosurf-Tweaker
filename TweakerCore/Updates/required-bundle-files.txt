@@ -1,0 +1,10 @@
+TweakerUI.exe
+asbridge.exe
+InjectHelper.exe
+LegacyDataConverter.exe
+TweakerNative.dll
+av_libglesv2.dll
+libHarfBuzzSharp.dll
+libSkiaSharp.dll
+PluginPayload/channels/TweakerPlugin.dll
+DevTools/Binaries/twllink.exe

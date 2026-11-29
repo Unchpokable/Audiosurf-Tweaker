@@ -4,7 +4,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
+
+using TweakerCore.Updates;
 
 namespace TweakerCore.PluginInstall
 {
@@ -117,7 +118,10 @@ namespace TweakerCore.PluginInstall
         /// </summary>
         public static bool NeedsUpdate(string engineDirectory, string payloadDirectory)
         {
-            if (!IsValidEngineFolder(engineDirectory) || string.IsNullOrWhiteSpace(payloadDirectory) || !Directory.Exists(payloadDirectory))
+            if (!IsValidEngineFolder(engineDirectory))
+                return false;
+
+            if (string.IsNullOrWhiteSpace(payloadDirectory) || !Directory.Exists(payloadDirectory))
                 return false;
 
             // Nothing Install would refuse outright can be pending, or startup would keep proposing an update
@@ -126,16 +130,31 @@ namespace TweakerCore.PluginInstall
                 return false;
 
             var manifest = PluginDeployManifest.Load(engineDirectory);
-            var shipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var payloadPaths = PayloadPaths(payloadDirectory);
+            var shipped = new HashSet<string>(payloadPaths.Where(path => PluginContent.GroupFor(path) == null),
+                StringComparer.OrdinalIgnoreCase);
 
-            foreach (var payloadFile in Directory.EnumerateFiles(payloadDirectory, "*", SearchOption.AllDirectories))
+            foreach (var group in PluginContent.Plan(engineDirectory, payloadDirectory, manifest, payloadPaths))
             {
-                var relativePath = ToManifestPath(Path.GetRelativePath(payloadDirectory, payloadFile));
-                shipped.Add(relativePath);
+                if (PluginContent.HasChanges(group))
+                    return true;
 
+                shipped.UnionWith(group.Incoming.Keys);
+                shipped.UnionWith(group.Actual.Keys);
+
+                if (group.Released != null)
+                {
+                    shipped.UnionWith(manifest.Files.Keys.Where(path =>
+                        string.Equals(PluginContent.GroupFor(path), group.Released, StringComparison.OrdinalIgnoreCase)));
+                }
+            }
+
+            foreach (var relativePath in payloadPaths.Where(path => PluginContent.GroupFor(path) == null))
+            {
                 try
                 {
-                    var targetPath = Path.Combine(engineDirectory, ToFileSystemPath(relativePath));
+                    var payloadFile = UpdateFiles.Within(payloadDirectory, relativePath);
+                    var targetPath = UpdateFiles.Within(engineDirectory, relativePath);
                     var decision = Decide(targetPath, payloadFile, relativePath, HashFile(payloadFile), manifest);
 
                     if (decision != FileDecision.None && decision != FileDecision.SkipDeleted)
@@ -148,17 +167,21 @@ namespace TweakerCore.PluginInstall
                 }
             }
 
+            var modified = ModifiedDroppedGroups(engineDirectory, shipped, manifest);
+
             foreach (var relativePath in manifest.Files.Keys)
             {
-                if (shipped.Contains(relativePath))
+                if (shipped.Contains(relativePath) || modified.Contains(PluginContent.GroupFor(relativePath)))
                     continue;
 
                 try
                 {
-                    var targetPath = Path.Combine(engineDirectory, ToFileSystemPath(relativePath));
-                    if (File.Exists(targetPath)
-                        && manifest.TryGetHash(relativePath, out var recordedHash)
-                        && HashesEqual(recordedHash, HashFile(targetPath)))
+                    var targetPath = UpdateFiles.Within(engineDirectory, relativePath);
+
+                    if (!File.Exists(targetPath) || !manifest.TryGetHash(relativePath, out var recordedHash))
+                        continue;
+
+                    if (HashesEqual(recordedHash, HashFile(targetPath)))
                     {
                         return true;
                     }
@@ -179,7 +202,25 @@ namespace TweakerCore.PluginInstall
         /// bundle is still installed. A partly installed plugin is worth more than an exception halfway through
         /// the tree.
         /// </summary>
-        public static PluginInstallReport Install(string engineDirectory, string payloadDirectory)
+        public static IReadOnlyList<string> MissingBundledContent(string engineDirectory, string payloadDirectory)
+        {
+            if (!IsValidEngineFolder(engineDirectory) || !HasPlugin(payloadDirectory))
+                return Array.Empty<string>();
+
+            var manifest = PluginDeployManifest.Load(engineDirectory);
+            var payloadPaths = PayloadPaths(payloadDirectory);
+
+            return PluginContent.Plan(engineDirectory, payloadDirectory, manifest, payloadPaths)
+                .SelectMany(group => group.Missing)
+                .ToArray();
+        }
+
+        private static string[] PayloadPaths(string payloadDirectory) =>
+            Directory.EnumerateFiles(payloadDirectory, "*", SearchOption.AllDirectories)
+                .Select(file => ToManifestPath(Path.GetRelativePath(payloadDirectory, file)))
+                .ToArray();
+
+        public static PluginInstallReport Install(string engineDirectory, string payloadDirectory, bool restoreMissing = false)
         {
             var report = new PluginInstallReport();
 
@@ -208,16 +249,51 @@ namespace TweakerCore.PluginInstall
             }
 
             var manifest = PluginDeployManifest.Load(engineDirectory);
+
+            string[] payloadPaths;
+            PluginContent.Group[] groups;
+
+            try
+            {
+                payloadPaths = PayloadPaths(payloadDirectory);
+                groups = PluginContent.Plan(engineDirectory, payloadDirectory, manifest, payloadPaths).ToArray();
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                report.Errors.Add(new PluginInstallError(null, exception.Message));
+
+                return report;
+            }
+
             var shipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var payloadFile in Directory.EnumerateFiles(payloadDirectory, "*", SearchOption.AllDirectories))
+            foreach (var group in groups)
             {
-                var relativePath = ToManifestPath(Path.GetRelativePath(payloadDirectory, payloadFile));
+                try
+                {
+                    PluginContent.Install(engineDirectory, payloadDirectory, group, manifest, shipped, restoreMissing, report);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    shipped.UnionWith(group.Actual.Keys);
+
+                    if (group.Released != null)
+                    {
+                        shipped.UnionWith(manifest.Files.Keys.Where(path =>
+                            string.Equals(PluginContent.GroupFor(path), group.Released, StringComparison.OrdinalIgnoreCase)));
+                    }
+
+                    report.Errors.Add(new PluginInstallError(group.Key, exception.Message));
+                }
+            }
+
+            foreach (var relativePath in payloadPaths.Where(path => PluginContent.GroupFor(path) == null))
+            {
                 shipped.Add(relativePath);
 
                 try
                 {
-                    InstallOne(engineDirectory, payloadFile, relativePath, manifest, report);
+                    InstallOne(engineDirectory, UpdateFiles.Within(payloadDirectory, relativePath), relativePath, manifest, report);
                 }
                 catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
                 {
@@ -225,7 +301,14 @@ namespace TweakerCore.PluginInstall
                 }
             }
 
-            RemoveDropped(engineDirectory, shipped, manifest, report);
+            try
+            {
+                RemoveDropped(engineDirectory, shipped, manifest, report);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                report.Errors.Add(new PluginInstallError(null, exception.Message));
+            }
 
             var pluginPath = PluginPath(engineDirectory);
             if (File.Exists(pluginPath))
@@ -291,10 +374,18 @@ namespace TweakerCore.PluginInstall
             foreach (var payloadFile in Directory.EnumerateFiles(payloadScripts))
             {
                 var fileName = Path.GetFileName(payloadFile);
+                var relativePath = ScriptsRelativeFolder + fileName;
+                var key = PluginContent.GroupFor(relativePath);
+
+                if (key != null && manifest.Variants.TryGetValue(key, out var destination))
+                {
+                    relativePath = destination + relativePath[key.Length..];
+                    fileName = Path.GetFileName(relativePath);
+                }
+
                 if (wanted != null && !wanted.Contains(fileName))
                     continue;
 
-                var relativePath = ScriptsRelativeFolder + fileName;
                 try
                 {
                     var targetPath = Path.Combine(engineDirectory, ToFileSystemPath(relativePath));
@@ -382,7 +473,11 @@ namespace TweakerCore.PluginInstall
             PluginDeployManifest manifest)
         {
             if (!File.Exists(targetPath))
-                return manifest.TryGetHash(relativePath, out _) ? FileDecision.SkipDeleted : FileDecision.Add;
+            {
+                var wasRemoved = !IsPlugin(relativePath) && manifest.TryGetHash(relativePath, out _);
+
+                return wasRemoved ? FileDecision.SkipDeleted : FileDecision.Add;
+            }
 
             // The DLL is never the user's, so it is never backed up - it is replaced whenever it differs. Version
             // first because that is the cheap answer and the meaningful one; the hash decides when two builds
@@ -479,22 +574,29 @@ namespace TweakerCore.PluginInstall
             PluginDeployManifest manifest,
             PluginInstallReport report)
         {
+            var modified = ModifiedDroppedGroups(engineDirectory, shipped, manifest);
+
             foreach (var relativePath in manifest.Files.Keys.ToList())
             {
                 if (shipped.Contains(relativePath))
                     continue;
 
-                var targetPath = Path.Combine(engineDirectory, ToFileSystemPath(relativePath));
-
                 try
                 {
+                    var targetPath = UpdateFiles.Within(engineDirectory, relativePath);
+
                     if (!File.Exists(targetPath))
                     {
                         manifest.Remove(relativePath);
                         continue;
                     }
 
-                    if (manifest.TryGetHash(relativePath, out var recordedHash) && HashesEqual(recordedHash, HashFile(targetPath)))
+                    var group = PluginContent.GroupFor(relativePath);
+                    var hasRecordedHash = manifest.TryGetHash(relativePath, out var recordedHash);
+                    var unchanged = !modified.Contains(group) && hasRecordedHash;
+                    unchanged = unchanged && HashesEqual(recordedHash, HashFile(targetPath));
+
+                    if (unchanged)
                     {
                         File.Delete(targetPath);
                         manifest.Remove(relativePath);
@@ -510,7 +612,21 @@ namespace TweakerCore.PluginInstall
                     report.Errors.Add(new PluginInstallError(relativePath, exception.Message));
                 }
             }
+
+            foreach (var (logical, physical) in manifest.Variants.ToArray())
+            {
+                if (!shipped.Any(path => string.Equals(PluginContent.GroupFor(path), physical, StringComparison.OrdinalIgnoreCase)))
+                    manifest.Variants.Remove(logical);
+            }
         }
+
+        private static HashSet<string> ModifiedDroppedGroups(string engineDirectory, HashSet<string> shipped, PluginDeployManifest manifest) =>
+            manifest.Files.Keys.Where(path => !shipped.Contains(path))
+                .Select(PluginContent.GroupFor)
+                .Where(group => group != null)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(group => PluginContent.UserModified(engineDirectory, group, manifest))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         private static void SaveManifest(string engineDirectory, PluginDeployManifest manifest, PluginInstallReport report)
         {
@@ -567,8 +683,7 @@ namespace TweakerCore.PluginInstall
 
         internal static string HashFile(string path)
         {
-            using (var stream = File.OpenRead(path))
-                return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+            return UpdateFiles.Hash(path).ToLowerInvariant();
         }
 
         /// <summary>

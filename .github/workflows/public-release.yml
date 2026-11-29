@@ -1,8 +1,6 @@
 # Manual public release from the organization's mirror repository.
 #
-# The plugin needs the proprietary Quest3D SDK and the DirectX June 2010 SDK, so the default
-# windows-latest runner builds everything except TweakerPlugin.dll. Point `runner` at a self-hosted
-# runner that has them for a complete release.
+# The release requires the Quest3D SDK and the DirectX June 2010 SDK. Use the SDK App or a configured runner.
 name: Public Release
 
 on:
@@ -69,29 +67,32 @@ jobs:
           & .\Scripts\Deploy.ps1
           if ($LASTEXITCODE -ne 0) { throw "Deploy.ps1 failed" }
 
-      - name: Check the plugin is in the bundle
-        if: steps.quest3d.outputs.token != ''
-        shell: pwsh
-        run: |
-          $dll = "distr\TweakerUI\PluginPayload\channels\TweakerPlugin.dll"
-          if (-not (Test-Path $dll)) {
-            throw "Quest3D SDK was configured but TweakerPlugin.dll is missing - the native build failed"
-          }
-          Get-Item $dll | Select-Object FullName, Length
-
       - name: Pack
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          $tag = "${{ inputs.tag }}"
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Expected a vX.Y.Z tag' }
+          $head = git rev-parse HEAD
+          git show-ref --verify --quiet "refs/tags/$tag"
+          if ($LASTEXITCODE -eq 0) {
+            $existing = git rev-list -n 1 "refs/tags/$tag"
+            if ($existing -ne $head) { throw "Tag '$tag' does not identify the built commit." }
+          }
+          elseif ($LASTEXITCODE -ne 1) { throw "Cannot verify tag '$tag'." }
           $zip = "Audiosurf-Tweaker-$tag.zip"
-          Compress-Archive -Path distr\* -DestinationPath $zip -Force
+          ./Tools/ReleaseChannel/Pack-Update.ps1 -RepositoryRoot . -Channel Stable -Build $tag -Archive $zip
           "RELEASE_ZIP=$zip" >> $env:GITHUB_ENV
+          "RELEASE_TARGET=$head" >> $env:GITHUB_ENV
 
       - name: Publish the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          $arguments = @("${{ inputs.tag }}", $env:RELEASE_ZIP, "--title", "${{ inputs.tag }}", "--generate-notes")
-          if ("${{ inputs.prerelease }}" -eq "true") { $arguments += "--prerelease" }
+          $arguments = @($env:RELEASE_TAG, $env:RELEASE_ZIP, "update-release.json", "--target", $env:RELEASE_TARGET, "--title", $env:RELEASE_TAG, "--generate-notes")
+          if ($env:RELEASE_PRERELEASE -eq "true") { $arguments += "--prerelease" }
           gh release create @arguments

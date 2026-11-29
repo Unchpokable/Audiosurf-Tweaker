@@ -120,6 +120,9 @@ namespace TweakerUI.Core
                 MB_OK | MB_ICONINFORMATION);
         }
 
+        internal static void ShowStartupMessage(string message) =>
+            MessageBox(IntPtr.Zero, message, AppShell.MainWindowTitle, MB_OK | MB_ICONINFORMATION);
+
         private static IntPtr FindRunningInstanceWindow()
         {
             var found = IntPtr.Zero;

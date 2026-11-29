@@ -260,12 +260,18 @@
 		</Exec>
 		<Warning Condition="'$(TweakerPluginConfigureExitCode)' == '0' AND '$(TweakerPluginBuildExitCode)' != '0'"
 		         Text="TweakerPlugin build failed (exit $(TweakerPluginBuildExitCode)). Skipping the in-game overlay plugin for this build." />
+		<Error Condition="'$(TweakerReleasePayload)' != '' AND ('$(TweakerPluginConfigureExitCode)' != '0' OR '$(TweakerPluginBuildExitCode)' != '0')"
+		       Text="The distribution requires a successful TweakerPlugin build." />
 	</Target>
 
 	<Target Name="CopyTweakerPlugin" AfterTargets="BuildTweakerPlugin" Condition="$([MSBuild]::IsOSPlatform('Windows'))">
 		<PropertyGroup>
 			<TweakerPluginDll>$(TweakerPluginBuildDir)\bin\Release\TweakerPlugin.dll</TweakerPluginDll>
+			<PluginPayloadDir Condition="'$(TweakerReleasePayload)' == ''">$(OutDir)PluginPayload</PluginPayloadDir>
+			<PluginPayloadDir Condition="'$(TweakerReleasePayload)' != ''">$(TweakerReleasePayload)</PluginPayloadDir>
 		</PropertyGroup>
+		<Error Condition="'$(TweakerReleasePayload)' != '' AND !Exists('$(TweakerPluginDll)')"
+		       Text="The distribution requires TweakerPlugin.dll." />
 		<!--
 		    The plugin's Lua scripts are loose files it loads from TweakerStuff\Scripts\ at runtime (see
 		    TweakerPlugin/src/lua/lua_host.cxx), deliberately - they are meant to be edited without a
@@ -313,14 +319,14 @@
 		    Only the content subtrees: channels\ holds one file under a fixed name, which cannot go stale
 		    this way, and re-copying a 9 MB dll on every build to prove it is a poor trade.
 		-->
-		<RemoveDir Directories="$(OutDir)PluginPayload\TweakerStuff" Condition="Exists('$(TweakerPluginDll)')" />
+		<RemoveDir Directories="$(PluginPayloadDir)\TweakerStuff" Condition="Exists('$(TweakerPluginDll)')" />
 		<!-- No <Error> here - a missing dll just means the overlay wasn't built this time (see above). -->
-		<Copy SourceFiles="$(TweakerPluginDll)" DestinationFolder="$(OutDir)PluginPayload\channels\" SkipUnchangedFiles="true"
+		<Copy SourceFiles="$(TweakerPluginDll)" DestinationFolder="$(PluginPayloadDir)\channels\" SkipUnchangedFiles="true"
 		      Condition="Exists('$(TweakerPluginDll)')" />
-		<Copy SourceFiles="@(TweakerPluginScripts)" DestinationFolder="$(OutDir)PluginPayload\TweakerStuff\Scripts\" SkipUnchangedFiles="true"
+		<Copy SourceFiles="@(TweakerPluginScripts)" DestinationFolder="$(PluginPayloadDir)\TweakerStuff\Scripts\" SkipUnchangedFiles="true"
 		      Condition="Exists('$(TweakerPluginDll)')" />
 		<!-- Р-22's layout: packages live under SkyboxReplacer\Skyboxes\, beside SkyConfigs\ and module.json. -->
-		<Copy SourceFiles="@(TweakerPluginSkyboxes)" DestinationFolder="$(OutDir)PluginPayload\TweakerStuff\SkyboxReplacer\Skyboxes\%(RecursiveDir)" SkipUnchangedFiles="true"
+		<Copy SourceFiles="@(TweakerPluginSkyboxes)" DestinationFolder="$(PluginPayloadDir)\TweakerStuff\SkyboxReplacer\Skyboxes\%(RecursiveDir)" SkipUnchangedFiles="true"
 		      Condition="Exists('$(TweakerPluginDll)')" />
 	</Target>
 </Project>

@@ -1,5 +1,5 @@
 # Nightly build channel: checks the organization mirror out with its component submodules and
-# publishes Audiosurf-Tweaker-Nightly-<yyyyMMdd>.zip as a pre-release.
+# publishes Audiosurf-Tweaker-Nightly-<yyyyMMdd>.zip.
 #
 # The Nightly repository has no code, so this file lives there; the source copy is
 # Tools/ReleaseChannel/nightly.yml in the main repository. Keep the two identical.
@@ -23,16 +23,14 @@ concurrency:
 
 jobs:
   build:
-    # The plugin needs the Quest3D SDK and the DirectX June 2010 SDK. The default hosted runner
-    # builds everything except TweakerPlugin.dll; set the repository variable NIGHTLY_RUNNER to a
-    # self-hosted runner that has them for a complete nightly.
+    # Use the Quest3D SDK App or set NIGHTLY_RUNNER to a runner with the SDK.
     runs-on: ${{ vars.NIGHTLY_RUNNER || 'windows-latest' }}
     steps:
       - name: Check out the mirror
         uses: actions/checkout@v4
         with:
           repository: Audiosurf-Tweaker/Audiosurf-Tweaker
-          ref: ${{ inputs.ref || 'main' }}
+          ref: ${{ github.event.client_payload.sha || inputs.ref || 'main' }}
           path: tweaker
           fetch-depth: 0
           submodules: false
@@ -70,23 +68,15 @@ jobs:
           & .\tweaker\Scripts\Deploy.ps1
           if ($LASTEXITCODE -ne 0) { throw "Deploy.ps1 failed" }
 
-      - name: Check the plugin is in the bundle
-        if: steps.quest3d.outputs.token != ''
-        shell: pwsh
-        run: |
-          $dll = "tweaker\distr\TweakerUI\PluginPayload\channels\TweakerPlugin.dll"
-          if (-not (Test-Path $dll)) {
-            throw "Quest3D SDK was configured but TweakerPlugin.dll is missing - the native build failed"
-          }
-          Get-Item $dll | Select-Object FullName, Length
-
       - name: Pack
         shell: pwsh
         run: |
           $date = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
+          $tag = "nightly-$date-$env:GITHUB_RUN_NUMBER"
           $zip = "Audiosurf-Tweaker-Nightly-$date.zip"
-          Compress-Archive -Path tweaker\distr\* -DestinationPath $zip -Force
+          ./tweaker/Tools/ReleaseChannel/Pack-Update.ps1 -RepositoryRoot tweaker -Channel Nightly -Build $tag -Archive $zip
           "NIGHTLY_DATE=$date" >> $env:GITHUB_ENV
+          "NIGHTLY_TAG=$tag" >> $env:GITHUB_ENV
           "NIGHTLY_ZIP=$zip" >> $env:GITHUB_ENV
 
       - name: Publish the nightly release
@@ -95,8 +85,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_REF: ${{ inputs.ref || 'main' }}
         run: |
-          $tag = "nightly-$env:NIGHTLY_DATE-$env:GITHUB_RUN_NUMBER"
           $title = "Nightly $env:NIGHTLY_DATE"
-          if ($env:BUILD_REF -ne "main") { $title += " ($env:BUILD_REF)" }
-          gh release create $tag $env:NIGHTLY_ZIP --repo $env:GITHUB_REPOSITORY `
-            --title $title --generate-notes
+          $arguments = @($env:NIGHTLY_TAG, $env:NIGHTLY_ZIP, "update-release.json", "--repo", $env:GITHUB_REPOSITORY, "--generate-notes")
+          if ($env:BUILD_REF -ne "main") {
+            $title += " ($env:BUILD_REF)"
+            $arguments += "--prerelease"
+          }
+          gh release create @arguments --title $title

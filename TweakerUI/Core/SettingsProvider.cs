@@ -28,6 +28,9 @@ namespace TweakerUI.Core
         internal static string ScriptAgents { get; set; }
         internal static bool ScriptAgentBinaries { get; set; }
 
+        internal static string UpdateChannel { get; set; }
+        internal static bool CheckForUpdatesAtStartup { get; set; } = true;
+
         internal static string WatcherDefaultTemp => @"Storage\temp.tasp";
     }
 }

@@ -5,10 +5,7 @@
 # clones skip it and only a workflow with a token can check it out
 # (Docs/Internal/repo-layout-plan.md, Tools/ReleaseChannel/README.md).
 #
-# Without a submodule or without the token the build continues without the in-game plugin: that
-# is the UI-only bundle, and saying so out loud beats failing a release for a missing optional
-# credential. A configured submodule with a bad token fails instead - a credential that is
-# present but broken must be visible.
+# A self-hosted runner may supply the SDK locally. Deploy validates the required plugin.
 param(
     [Parameter(Mandatory)][string] $RepositoryRoot,
     [string] $Token = $env:QUEST3D_TOKEN
@@ -22,12 +19,12 @@ $gitmodules = Join-Path $root ".gitmodules"
 
 if (-not (Test-Path $gitmodules) -or
     -not (Select-String -Path $gitmodules -SimpleMatch "path = $path" -Quiet)) {
-    Write-Host "No Quest3D SDK submodule in .gitmodules - building without the in-game plugin"
+    Write-Host "No Quest3D SDK submodule in .gitmodules. The distribution requires a local SDK."
     exit 0
 }
 
 if (-not $Token) {
-    Write-Warning "QUEST3D_TOKEN is not set - building without the in-game plugin"
+    Write-Host "QUEST3D_TOKEN is not set. The distribution requires a local SDK."
     exit 0
 }
 
