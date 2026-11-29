@@ -28,6 +28,9 @@ namespace TweakerCore.Updates
         [JsonIgnore]
         public UpdateChannel UpdateChannel => Enum.Parse<UpdateChannel>(Channel);
 
+        [JsonIgnore]
+        public bool IsLocal => Commit != null && Build == "local-" + Commit;
+
         public static UpdateBundle Read(string directory)
         {
             var path = UpdateFiles.Within(directory, Name);
@@ -42,9 +45,9 @@ namespace TweakerCore.Updates
             validChannel = validChannel && bundle.Channel == channel.ToString();
 
             var validManifest = bundle.Format == 1 && validChannel;
-            validManifest = validManifest && UpdateBuild.IsValid(channel, bundle.Build);
             validManifest = validManifest && bundle.Commit?.Length == 40;
             validManifest = validManifest && bundle.Commit.All(Uri.IsHexDigit);
+            validManifest = validManifest && (bundle.IsLocal || UpdateBuild.IsValid(channel, bundle.Build));
             validManifest = validManifest && bundle.Files != null;
 
             if (!validManifest)
@@ -139,7 +142,8 @@ namespace TweakerCore.Updates
             }
 
             var bundle = Read(directory);
-            var matches = bundle != null && bundle.UpdateChannel == release.Channel;
+            var matches = bundle != null && !bundle.IsLocal;
+            matches = matches && bundle.UpdateChannel == release.Channel;
             matches = matches && bundle.Build == release.Build;
 
             if (!matches)

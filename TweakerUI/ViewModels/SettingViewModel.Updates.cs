@@ -46,7 +46,21 @@ namespace TweakerUI.ViewModels
         }
 
         public string UpdateChannelName => SelectedChannel.ToString();
-        public string InstalledBuildName => _installedBuild?.Build ?? "Local build";
+
+        public string InstalledBuildName
+        {
+            get
+            {
+                if (_installedBuild == null)
+                    return "Unknown build";
+
+                if (_installedBuild.IsLocal)
+                    return $"Local build ({_installedBuild.Commit[..7]})";
+
+                return _installedBuild.Build;
+            }
+        }
+
         public bool HasUpdateBuild => _installedBuild != null;
         public bool CanCheckForUpdates => HasUpdateBuild && !UpdateBusy;
         public bool HasUpdateStatus => !string.IsNullOrEmpty(UpdateStatus);
@@ -95,7 +109,13 @@ namespace TweakerUI.ViewModels
                 OnPropertyChanged(nameof(UpdateChannelName));
                 OnPropertyChanged(nameof(InstalledBuildName));
 
-                if (HasUpdateBuild && CheckForUpdatesAtStartup)
+                if (!HasUpdateBuild)
+                {
+                    UpdateStatus = "This installation is missing its update manifest.";
+                    return;
+                }
+
+                if (CheckForUpdatesAtStartup)
                     await CheckUpdatesAsync(false);
             }
             catch (Exception error)
@@ -168,7 +188,7 @@ namespace TweakerUI.ViewModels
                 UpdateStatus = $"{release.Build} is available.";
 
                 var switchWarning = "";
-                if (_installedBuild.UpdateChannel != channel)
+                if (!_installedBuild.IsLocal && _installedBuild.UpdateChannel != channel)
                 {
                     switchWarning = channel == UpdateChannel.Stable
                         ? "\n\nThis can roll back features in the installed Nightly build."

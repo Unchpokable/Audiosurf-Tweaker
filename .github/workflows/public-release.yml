@@ -62,16 +62,10 @@ jobs:
 
       - name: Build the release bundle
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          & .\Scripts\Deploy.ps1
-          if ($LASTEXITCODE -ne 0) { throw "Deploy.ps1 failed" }
-
-      - name: Pack
-        shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          $ErrorActionPreference = "Stop"
           $tag = $env:RELEASE_TAG
           if ($tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Expected a vX.Y.Z tag' }
           $head = git rev-parse HEAD
@@ -81,10 +75,20 @@ jobs:
             if ($existing -ne $head) { throw "Tag '$tag' does not identify the built commit." }
           }
           elseif ($LASTEXITCODE -ne 1) { throw "Cannot verify tag '$tag'." }
+
+          & .\Scripts\Deploy.ps1 -UpdateChannel Stable -UpdateBuild $tag
+          if ($LASTEXITCODE -ne 0) { throw "Deploy.ps1 failed" }
+          "RELEASE_TARGET=$head" >> $env:GITHUB_ENV
+
+      - name: Pack
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG
           $zip = "Audiosurf-Tweaker-$tag.zip"
           ./Tools/ReleaseChannel/Pack-Update.ps1 -RepositoryRoot . -Channel Stable -Build $tag -Archive $zip
           "RELEASE_ZIP=$zip" >> $env:GITHUB_ENV
-          "RELEASE_TARGET=$head" >> $env:GITHUB_ENV
 
       - name: Publish the release
         shell: pwsh

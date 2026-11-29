@@ -69,6 +69,9 @@ namespace TweakerCore.Updates
             if (installed == null || release == null)
                 return false;
 
+            if (installed.IsLocal)
+                return true;
+
             return release.Channel != installed.UpdateChannel
                 || UpdateBuild.Compare(release.Channel, release.Build, installed.Build) > 0;
         }

@@ -25,15 +25,19 @@
 # to "LegacyDataConverter.exe" expecting it directly next to TweakerUI.exe, which is exactly where
 # this places it.
 #
-# Usage: Scripts/Deploy.sh [Configuration] [Runtime]
+# Usage: Scripts/Deploy.sh [Configuration] [Runtime] [UpdateChannel] [UpdateBuild]
 #   Configuration - default Release
 #   Runtime       - RID for the self-contained TweakerUI publish, default win-x64 (the only
 #                   supported target - the live game IPC is Windows-only regardless, see roadmap)
+#   UpdateChannel - default Nightly
+#   UpdateBuild   - release tag, or omitted for a local bundle
 
 set -euo pipefail
 
 CONFIGURATION="${1:-Release}"
 RUNTIME="${2:-win-x64}"
+UPDATE_CHANNEL="${3:-Nightly}"
+UPDATE_BUILD="${4:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -172,6 +176,14 @@ DEVTOOLS_PAYLOAD="$(dirname "$DEVTOOLS_STAMP")/DevToolsPayload"
 mkdir -p "$TWEAKER_OUT/DevTools"
 cp -rf "$DEVTOOLS_PAYLOAD/." "$TWEAKER_OUT/DevTools/"
 echo "    $DEVTOOLS_PAYLOAD -> $TWEAKER_OUT/DevTools"
+
+echo "==> Writing update bundle manifest"
+MANIFEST_WRITER="$(cygpath -m "$REPO_ROOT/Tools/ReleaseChannel/Write-UpdateBundleManifest.ps1")"
+manifest_args=(-RepositoryRoot "$(cygpath -m "$REPO_ROOT")" -Channel "$UPDATE_CHANNEL")
+if [ -n "$UPDATE_BUILD" ]; then
+    manifest_args+=(-Build "$UPDATE_BUILD")
+fi
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$MANIFEST_WRITER" "${manifest_args[@]}"
 
 # --- Summary ---------------------------------------------------------------------------------
 FILE_COUNT="$(find "$DIST_DIR" -type f | wc -l)"

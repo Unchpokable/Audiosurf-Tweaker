@@ -146,6 +146,50 @@ namespace TweakerCore.Tests
             Assert.That(UpdateBuild.Compare(UpdateChannel.Nightly, "nightly-20261121-10", "nightly-20261121-9"), Is.GreaterThan(0));
         }
 
+        [Test]
+        public async Task LocalBundleCanInstallNightlyAndPreserveLocalChanges()
+        {
+            var localBuild = "local-" + new string('0', 40);
+            WriteBundle(_installed, localBuild, UpdateChannel.Nightly);
+            Write(_installed, Skin, "personal changes");
+
+            var installed = UpdateBundle.Read(_installed);
+            var nightly = Release("nightly-20261130-7", UpdateChannel.Nightly);
+
+            Assert.That(installed.IsLocal, Is.True);
+            Assert.That(installed.UpdateChannel, Is.EqualTo(UpdateChannel.Nightly));
+            Assert.That(UpdateService.IsAvailable(installed, nightly), Is.True);
+            Assert.That(UpdateService.IsAvailable(installed, Release("v1.0.0")), Is.True);
+
+            await Stage(nightly.Build, nightly.Channel);
+            _service.Queue(Array.Empty<string>());
+            _service.ApplyOrRecover();
+
+            var updated = UpdateBundle.Read(_installed);
+
+            Assert.That(updated.IsLocal, Is.False);
+            Assert.That(updated.Build, Is.EqualTo(nightly.Build));
+            Assert.That(UpdateService.IsAvailable(updated, nightly), Is.False);
+            Assert.That(Read(Skin), Is.EqualTo("personal changes"));
+            Assert.That(Read(Variant), Is.EqualTo(nightly.Build));
+        }
+
+        [Test]
+        public void RejectsLocalBundlesAsPublishedUpdates()
+        {
+            var localBuild = "local-" + new string('0', 40);
+            var source = Path.Combine(_root, "local", "TweakerUI");
+            var archive = Path.Combine(_root, "local.zip");
+
+            WriteBundle(source, localBuild, UpdateChannel.Nightly);
+            ZipFile.CreateFromDirectory(Path.GetDirectoryName(source), archive);
+
+            var release = Release(localBuild, UpdateChannel.Nightly);
+
+            Assert.Throws<InvalidDataException>(() =>
+                UpdateBundle.Extract(archive, Path.Combine(_root, "stage"), release, CancellationToken.None));
+        }
+
         [TestCase("TweakerNative.dll")]
         [TestCase("av_libglesv2.dll")]
         [TestCase("libHarfBuzzSharp.dll")]
@@ -227,20 +271,21 @@ namespace TweakerCore.Tests
             }
         }
 
-        private async Task Stage(string build)
+        private async Task Stage(string build, UpdateChannel channel = UpdateChannel.Stable)
         {
             var source = Path.Combine(_root, build, "TweakerUI");
             var archive = Path.Combine(_root, build + ".zip");
 
-            WriteBundle(source, build);
+            WriteBundle(source, build, channel);
             ZipFile.CreateFromDirectory(Path.GetDirectoryName(source), archive);
 
-            await _service.DownloadAsync(new LocalProvider(archive), Release(build), null, CancellationToken.None);
+            await _service.DownloadAsync(new LocalProvider(archive), Release(build, channel), null, CancellationToken.None);
         }
 
-        private static UpdateRelease Release(string version) => new(UpdateChannel.Stable, version, null, 1);
+        private static UpdateRelease Release(string version, UpdateChannel channel = UpdateChannel.Stable) =>
+            new(channel, version, null, 1);
 
-        private static void WriteBundle(string directory, string version)
+        private static void WriteBundle(string directory, string version, UpdateChannel channel = UpdateChannel.Stable)
         {
             var files = new Dictionary<string, string>();
             var bundlePaths = UpdateBundle.RequiredFiles.Concat(new[] { Skin, Missing, UpdateBundle.Settings });
@@ -254,7 +299,7 @@ namespace TweakerCore.Tests
             var manifest = new UpdateBundle
             {
                 Format = 1,
-                Channel = "Stable",
+                Channel = channel.ToString(),
                 Build = version,
                 Commit = new string('0', 40),
                 Files = files

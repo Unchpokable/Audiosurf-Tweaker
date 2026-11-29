@@ -79,13 +79,17 @@ require a successful in-game plugin build before publishing.
 
 ## Update bundles
 
-`Pack-Update.ps1` records the build tag, source commit and file hashes in
-`TweakerUI/update-bundle.json` inside the ZIP. It also emits `update-release.json` as a release
-asset. Releases with this marker must attach exactly one ZIP. Tweaker reads the download URL
+Both Deploy scripts write `TweakerUI/update-bundle.json` with the source commit and file hashes.
+A local bundle checks Nightly by default and can accept a published update from the selected
+channel. The release workflows pass the channel and tag to Deploy before packaging.
+
+`Pack-Update.ps1` checks the deployed identity and packages that manifest with the bundle.
+It emits `update-release.json` as a release asset. Releases with this marker must attach
+exactly one ZIP. Tweaker reads the download URL
 and digest from the asset metadata, so the ZIP can be renamed independently of the release tag.
 The tag is the build identifier used for version comparison.
 
-The packer and Tweaker validate the required executables and native libraries against
+Deploy and Tweaker validate the required executables and native libraries against
 [`required-bundle-files.txt`](../../TweakerCore/Updates/required-bundle-files.txt). Maintain that
 list when changing the binaries shipped with the full bundle. Extract the first update-capable ZIP
 manually into its own directory.
@@ -94,5 +98,6 @@ manually into its own directory.
 
 The Nightly repository has no code, so its workflow is not mirrored from here: the source is kept
 as [`nightly.yml`](nightly.yml) and copied into that repository by hand. Keep the two identical.
-When rolling out the format, mirror the commit containing `Pack-Update.ps1` before enabling the
-new workflow in the Nightly repository. Manual builds of refs other than `main` publish as prereleases.
+For rollout, mirror the matching Deploy scripts, copy the workflow to the Nightly repository,
+then run Nightly on `main`. Workflows that just archive `distr` publish without release metadata.
+Manual builds of refs other than `main` publish as prereleases.

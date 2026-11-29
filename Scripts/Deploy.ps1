@@ -32,13 +32,21 @@
     RID for the self-contained TweakerUI publish. Default: win-x64 (the only supported target -
     the live game IPC is Windows-only regardless, see roadmap).
 
+.PARAMETER UpdateChannel
+    Release channel, or the initial update preference for a local bundle. Default: Nightly.
+
+.PARAMETER UpdateBuild
+    Release tag. Omit for a local bundle identified by its source commit.
+
 .EXAMPLE
     .\Scripts\Deploy.ps1
 #>
 [CmdletBinding()]
 param(
     [string]$Configuration = "Release",
-    [string]$Runtime = "win-x64"
+    [string]$Runtime = "win-x64",
+    [ValidateSet('Stable', 'Nightly')][string]$UpdateChannel = 'Nightly',
+    [string]$UpdateBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -163,6 +171,10 @@ $devToolsRoot = Join-Path $tweakerOut "DevTools"
 New-Item -ItemType Directory -Force -Path $devToolsRoot | Out-Null
 Copy-Item (Join-Path $devToolsPayload "*") -Destination $devToolsRoot -Recurse -Force
 Write-Host "    $devToolsPayload -> $devToolsRoot"
+
+Write-Host "==> Writing update bundle manifest"
+$manifestWriter = Join-Path $repoRoot "Tools/ReleaseChannel/Write-UpdateBundleManifest.ps1"
+& $manifestWriter -RepositoryRoot $repoRoot -Channel $UpdateChannel -Build $UpdateBuild
 
 # --- Summary ------------------------------------------------------------------------------------
 $stats = Get-ChildItem $distDir -Recurse -File | Measure-Object -Property Length -Sum

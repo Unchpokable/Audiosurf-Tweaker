@@ -65,18 +65,18 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          & .\tweaker\Scripts\Deploy.ps1
+          $date = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
+          $tag = "nightly-$date-$env:GITHUB_RUN_NUMBER"
+          & .\tweaker\Scripts\Deploy.ps1 -UpdateChannel Nightly -UpdateBuild $tag
           if ($LASTEXITCODE -ne 0) { throw "Deploy.ps1 failed" }
+          "NIGHTLY_DATE=$date" >> $env:GITHUB_ENV
+          "NIGHTLY_TAG=$tag" >> $env:GITHUB_ENV
 
       - name: Pack
         shell: pwsh
         run: |
-          $date = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
-          $tag = "nightly-$date-$env:GITHUB_RUN_NUMBER"
-          $zip = "Audiosurf-Tweaker-Nightly-$date.zip"
-          ./tweaker/Tools/ReleaseChannel/Pack-Update.ps1 -RepositoryRoot tweaker -Channel Nightly -Build $tag -Archive $zip
-          "NIGHTLY_DATE=$date" >> $env:GITHUB_ENV
-          "NIGHTLY_TAG=$tag" >> $env:GITHUB_ENV
+          $zip = "Audiosurf-Tweaker-Nightly-$env:NIGHTLY_DATE.zip"
+          ./tweaker/Tools/ReleaseChannel/Pack-Update.ps1 -RepositoryRoot tweaker -Channel Nightly -Build $env:NIGHTLY_TAG -Archive $zip
           "NIGHTLY_ZIP=$zip" >> $env:GITHUB_ENV
 
       - name: Publish the nightly release
