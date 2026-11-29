@@ -41,6 +41,9 @@ namespace TweakerUI.Core
             Bind("ScriptAgentSetup", false, () => Settings.ScriptAgentSetup, v => Settings.ScriptAgentSetup = v),
             Bind("ScriptAgents", "claude-code,codex,cursor", () => Settings.ScriptAgents, v => Settings.ScriptAgents = v),
             Bind("ScriptAgentBinaries", false, () => Settings.ScriptAgentBinaries, v => Settings.ScriptAgentBinaries = v),
+
+            Bind("UpdateChannel", "", () => Settings.UpdateChannel, v => Settings.UpdateChannel = v),
+            Bind("CheckForUpdatesAtStartup", true, () => Settings.CheckForUpdatesAtStartup, v => Settings.CheckForUpdatesAtStartup = v),
         };
 
         // Keys that used to be written here and no longer are. Their values are not carried anywhere - the

@@ -267,7 +267,10 @@ namespace AudiosurfInterface.Bridge
             try
             {
                 if (_bridgeProcess != null && !_bridgeProcess.HasExited)
+                {
                     _bridgeProcess.Kill();
+                    _bridgeProcess.WaitForExit(2_000);
+                }
             }
             catch (Exception ex) when (ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception)
             {

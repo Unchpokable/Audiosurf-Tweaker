@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="TweakerCore.Tests" />
+    <EmbeddedResource Include="Updates\required-bundle-files.txt" LogicalName="Updates/required-bundle-files.txt" />
   </ItemGroup>
 
   <!-- Sky projects (Skyboxes/SkyTemplates, SkyEditorSupport). The templates are TweakerCore's own; the shader headers

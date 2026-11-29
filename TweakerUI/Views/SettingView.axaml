@@ -25,6 +25,34 @@
                     </StackPanel>
                 </Border>
 
+                <Border Classes="Card Roomy">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="Updates" Classes="CardTitle"/>
+                        <Grid ColumnDefinitions="*,Auto">
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding InstalledBuildName}" Classes="ToggleLabel"/>
+                                <TextBlock Text="{Binding UpdateChannelName}" Classes="STToggleHint"/>
+                            </StackPanel>
+                            <Button Grid.Column="1" Classes="ActionButton" Content="Change channel…"
+                                    IsEnabled="{Binding CanCheckForUpdates}" Command="{Binding ChangeUpdateChannelCommand}"/>
+                        </Grid>
+                        <Border Classes="ToggleRow" IsEnabled="{Binding HasUpdateBuild}">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Text="Check for updates at startup" Classes="ToggleLabel" VerticalAlignment="Center"/>
+                                <ToggleButton Grid.Column="1" Classes="Switch" IsChecked="{Binding CheckForUpdatesAtStartup, Mode=TwoWay}"/>
+                            </Grid>
+                        </Border>
+                        <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
+                            <Button Classes="ActionButton" Content="Check now" IsEnabled="{Binding CanCheckForUpdates}"
+                                    Command="{Binding CheckForUpdatesCommand}"/>
+                            <Button Classes="ActionButton" Content="Cancel" IsVisible="{Binding CanCancelUpdate}"
+                                    Command="{Binding CancelUpdateCommand}"/>
+                        </WrapPanel>
+                        <TextBlock Classes="STToggleHint" TextWrapping="Wrap" Text="{Binding UpdateStatus}"
+                                   IsVisible="{Binding HasUpdateStatus}"/>
+                    </StackPanel>
+                </Border>
+
                 <!-- Paths -->
                 <Border Classes="Card Roomy">
                     <StackPanel Spacing="14">

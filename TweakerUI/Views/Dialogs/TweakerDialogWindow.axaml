@@ -21,7 +21,10 @@
                 VerticalAlignment="Center"
                 BoxShadow="0 4 24 0 #40000000">
             <StackPanel Spacing="20">
-                <TextBlock Text="{Binding Message}" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" FontSize="15" HorizontalAlignment="Center" TextAlignment="Center"/>
+                <ScrollViewer x:Name="MessageScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <TextBlock Text="{Binding Message}" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap"
+                               FontSize="15" HorizontalAlignment="Center" TextAlignment="Center"/>
+                </ScrollViewer>
                 <!-- Populated from code-behind: the choice list is per-dialog (two buttons for the
                      OK/Cancel pair, three for the plugin flows), and building it here would mean an
                      ItemsControl reaching back out to the Window for its click command. -->

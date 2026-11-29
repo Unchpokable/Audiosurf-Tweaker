@@ -64,6 +64,7 @@ TWEAKER_OUT="$DIST_DIR/TweakerUI"
 echo "==> Publishing TweakerUI ($CONFIGURATION, $RUNTIME, Native AOT)"
 dotnet publish "$TWEAKER_UI_PROJ" -c "$CONFIGURATION" -r "$RUNTIME" --self-contained true \
     -p:PublishAot=true \
+    "-p:TweakerReleasePayload=$(cygpath -m "$TWEAKER_OUT/PluginPayload")" \
     -p:DebugType=none -p:CopyOutputSymbolsToPublishDirectory=false \
     -o "$TWEAKER_OUT"
 
@@ -97,36 +98,14 @@ cp -f "$INJECT_HELPER_EXE" "$TWEAKER_OUT/"
 echo "    $INJECT_HELPER_EXE -> $TWEAKER_OUT"
 
 # The plugin ships as PluginPayload/ - a mirror of the layout its files take inside the game, so
-# installing it is a plain copy of the tree (Docs/Internal/plugin-offline-mode.md §6.1, §6.3):
+# installing it is a plain copy of the tree (Docs/Internal/plugin-offline-mode.md В§6.1, В§6.3):
 #
 #     PluginPayload/channels/TweakerPlugin.dll      the game loads this by itself at startup
 #     PluginPayload/TweakerStuff/Scripts/*.lua      loose Lua files, edited without a rebuild
 #     PluginPayload/TweakerStuff/SkyboxReplacer/Skyboxes/*.sky    shipped sky packages
 #
-# What belongs in there is decided by CopyTweakerPlugin, not here - including which scripts and sky
-# packages ship at all (a dev/ subfolder in either source folder never does).
-#
-# The whole folder is copied rather than reassembled here on purpose: those paths are not
-# cosmetic - PluginInstallation keys every file by its path relative to the payload root, and a
-# DLL placed anywhere but channels/ installs to a folder the game never scans for channels. One
-# place defines that layout (TweakerUI.csproj's CopyTweakerPlugin), and this copies what it made.
-#
-# Optional: the plugin's CMake build needs the DirectX/Quest3D SDKs and a vendored ImGui tree
-# (none guaranteed present, see TweakerUI.csproj's BuildTweakerPlugin target), and installing it
-# is an opt-in [Experimental] Settings toggle - a bundle without it is still a complete Tweaker.
-echo "==> Locating PluginPayload/ from the CMake pre-build hook (optional - in-game plugin)"
-# Searched by the dll, then walked two levels up to the payload root: several build trees live
-# under bin/ (x64/Debug, the publish one, the msbuild hook's), and a directory's own timestamp
-# says when an entry was last added to it, which is not the same as "this is the freshest plugin".
-PLUGIN_PAYLOAD_DLL="$(find "$REPO_ROOT/TweakerUI/bin" -type f -ipath "*/PluginPayload/channels/TweakerPlugin.dll" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)"
-if [ -n "$PLUGIN_PAYLOAD_DLL" ]; then
-    PLUGIN_PAYLOAD="$(dirname "$(dirname "$PLUGIN_PAYLOAD_DLL")")"
-    cp -rf "$PLUGIN_PAYLOAD" "$TWEAKER_OUT/"
-    echo "    $PLUGIN_PAYLOAD -> $TWEAKER_OUT/PluginPayload"
-    assert_plugin_payload "$PLUGIN_PAYLOAD"
-else
-    echo "    PluginPayload/channels/TweakerPlugin.dll not found - the in-game plugin will be unavailable in this bundle (see TweakerPlugin/cmake/*.cmake)."
-fi
+# CopyTweakerPlugin stages the payload from this publish directly into the distribution.
+assert_plugin_payload "$TWEAKER_OUT/PluginPayload"
 
 # --- 2. LegacyDataConverter: old-style net481 csproj, needs full MSBuild, not dotnet CLI ---------
 echo "==> Locating MSBuild.exe (LegacyDataConverter is net481, dotnet CLI can't build it)"
@@ -161,9 +140,9 @@ cp -f "$LEGACY_EXE" "$TWEAKER_OUT/"
 echo "    $LEGACY_EXE -> $TWEAKER_OUT"
 
 # --- 3. twllink: the Lua project linker, Native AOT ----------------------------------------------
-# One self-contained exe with no runtime to install (Docs/Internal/lua-engine-fix-roadmap.md §9.2,
-# §9.9). It goes to DevTools/Binaries/ beside TweakerUI.exe - the folder the Script Dev tab runs it from
-# and puts on an editor's PATH (Docs/Internal/script-manager.md §8.1). Not part of
+# One self-contained exe with no runtime to install (Docs/Internal/lua-engine-fix-roadmap.md В§9.2,
+# В§9.9). It goes to DevTools/Binaries/ beside TweakerUI.exe - the folder the Script Dev tab runs it from
+# and puts on an editor's PATH (Docs/Internal/script-manager.md В§8.1). Not part of
 # PluginPayload/ - it is a tool of the host, and the game never sees it. Published into its own
 # folder and only the exe is taken: Native AOT leaves ~16 MB of symbols next to it.
 LINKER_PROJ="$REPO_ROOT/TweakerLuaLinker/TweakerLuaLinker.csproj"
@@ -180,7 +159,7 @@ echo "    $LINKER_OUT/twllink.exe -> $DEVTOOLS_OUT"
 
 # --- 4. The rest of DevTools/: CgrPy ---------------------------------------------------------
 # What goes in is decided by TweakerUI.csproj's CopyDevTools target, which stages it as DevToolsPayload/
-# (Docs/Internal/dev-bundle-roadmap.md §3.1); this only carries it over, as with PluginPayload/ above.
+# (Docs/Internal/dev-bundle-roadmap.md В§3.1); this only carries it over, as with PluginPayload/ above.
 # The freshest of the bin/ trees is the one with the newest DevToolsPayload.stamp - the publish above
 # has just written it. The files inside cannot tell: Copy keeps their source timestamps.
 echo "==> Locating DevToolsPayload/ (CgrPy) from the TweakerUI build"

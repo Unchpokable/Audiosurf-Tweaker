@@ -16,7 +16,7 @@ namespace TweakerCore.Scripting
         /// <summary>Written by Tweaker and unchanged since.</summary>
         Shipped,
 
-        /// <summary>Written by Tweaker and changed since - the next plugin update moves this copy to ".old".</summary>
+        /// <summary>Written by Tweaker and changed since. A plugin update can install the bundled script alongside it.</summary>
         Modified
     }
 
@@ -83,18 +83,27 @@ namespace TweakerCore.Scripting
             var payloadFolder = string.IsNullOrWhiteSpace(payloadDirectory)
                 ? null
                 : Path.Combine(payloadDirectory, PluginInstallation.StuffFolderName, PluginInstallation.ScriptsFolderName);
-            var shipped = payloadFolder != null && Directory.Exists(payloadFolder)
-                ? Directory.EnumerateFiles(payloadFolder).Where(IsScript).ToList()
-                : new List<string>();
 
             var manifest = PluginDeployManifest.Load(engineDirectory);
+            var shipped = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            if (payloadFolder != null && Directory.Exists(payloadFolder))
+            {
+                foreach (var payloadFile in Directory.EnumerateFiles(payloadFolder).Where(IsScript))
+                {
+                    var original = PluginInstallation.ScriptsRelativeFolder + Path.GetFileName(payloadFile);
+                    var installed = manifest.Variants.GetValueOrDefault(original) ?? original;
+                    shipped[Path.GetFileName(installed)] = payloadFile;
+                }
+            }
+
             var config = ScriptsConfig.Load(engineDirectory);
 
             foreach (var file in ScriptOrder.Arrange(files.Where(IsScript), config.Order))
             {
                 var path = Path.Combine(folder, file);
                 var hash = TryHash(path);
-                var payloadFile = shipped.FirstOrDefault(p => string.Equals(Path.GetFileName(p), file, StringComparison.OrdinalIgnoreCase));
+                var payloadFile = shipped.GetValueOrDefault(file);
 
                 result.Add(new GameScript
                 {
@@ -109,9 +118,8 @@ namespace TweakerCore.Scripting
                 });
             }
 
-            foreach (var payloadFile in shipped.OrderBy(p => p, StringComparer.Ordinal))
+            foreach (var (file, payloadFile) in shipped.OrderBy(entry => entry.Key, StringComparer.Ordinal))
             {
-                var file = Path.GetFileName(payloadFile);
                 if (present.Contains(file))
                     continue;
 

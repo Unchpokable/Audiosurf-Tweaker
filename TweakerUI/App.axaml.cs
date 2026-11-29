@@ -6,6 +6,7 @@ using Avalonia.Threading;
 using AudiosurfInterface;
 using AudiosurfInterface.Bridge;
 using TweakerCore.Engine;
+using TweakerCore.PluginInstall;
 using TweakerUI.Core;
 using TweakerUI.Core.Dialogs;
 using TweakerUI.ViewModels;
@@ -21,6 +22,7 @@ namespace TweakerUI
             AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
             SkinPackager.OperationFailed += OnSkinPackagerOperationFailed;
             LegacyConverter.ConversionFailed += OnLegacyConversionFailed;
+            PluginDeployManifest.LoadWarning += OnPluginManifestLoadWarning;
             Logger.ReadWriteException += OnLoggerReadWriteException;
         }
 
@@ -65,6 +67,11 @@ namespace TweakerUI
         private void OnLegacyConversionFailed(string path, Exception exception)
         {
             Logger.Log("LegacyConverter", $"Failed to convert '{path}': {exception}");
+        }
+
+        private void OnPluginManifestLoadWarning(string context, Exception exception)
+        {
+            Logger.Log("PluginDeployManifest", $"{context}\n{exception}");
         }
 
         private void OnAudiosurfBridgeDiagnostic(AsBridgeDiagnostic diagnostic)

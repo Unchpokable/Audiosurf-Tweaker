@@ -61,7 +61,7 @@
                                                             <TextBlock Text="Bundled"/>
                                                         </Border>
                                                         <Border Classes="SMBadge Edited" IsVisible="{Binding IsEdited}"
-                                                                ToolTip.Tip="Comes with Tweaker and was changed since. The next plugin update keeps your version as a .old copy and puts the bundled one back.">
+                                                                ToolTip.Tip="Comes with Tweaker and was changed since. Plugin updates keep your version and put the bundled script alongside it.">
                                                             <TextBlock Text="Bundled, edited"/>
                                                         </Border>
                                                         <Border Classes="SMBadge" IsVisible="{Binding IsUsers}"

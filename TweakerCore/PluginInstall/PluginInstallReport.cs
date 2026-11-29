@@ -2,6 +2,8 @@ using System.Collections.Generic;
 
 namespace TweakerCore.PluginInstall
 {
+    public sealed record PluginContentVariant(string LocalPath, string BundledPath);
+
     /// <summary>A shipped file that was updated over a copy the user had changed, and where their copy went.</summary>
     public sealed class PluginFileBackup
     {
@@ -48,6 +50,8 @@ namespace TweakerCore.PluginInstall
         /// <summary>Updated over the user's own version, which was renamed out of the way first.</summary>
         public List<PluginFileBackup> UpdatedWithBackup { get; } = new List<PluginFileBackup>();
 
+        public List<PluginContentVariant> InstalledAlongside { get; } = new();
+
         /// <summary>Shipped files the user deleted. Deliberately not restored - deleting one is a decision.</summary>
         public List<string> SkippedDeleted { get; } = new List<string>();
 
@@ -69,7 +73,12 @@ namespace TweakerCore.PluginInstall
         {
             get
             {
-                return Added.Count > 0 || Updated.Count > 0 || UpdatedWithBackup.Count > 0 || Removed.Count > 0 || Released.Count > 0;
+                var wroteFiles = Added.Count > 0 || Updated.Count > 0;
+                wroteFiles = wroteFiles || UpdatedWithBackup.Count > 0 || InstalledAlongside.Count > 0;
+
+                var releasedFiles = Removed.Count > 0 || Released.Count > 0;
+
+                return wroteFiles || releasedFiles;
             }
         }
     }

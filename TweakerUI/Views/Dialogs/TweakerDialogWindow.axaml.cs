@@ -1,9 +1,12 @@
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Threading;
+
 using TweakerUI.Core.Dialogs;
 
 namespace TweakerUI.Views.Dialogs
@@ -99,6 +102,8 @@ namespace TweakerUI.Views.Dialogs
             dialog.Width = owner.Width;
             dialog.Height = owner.Height;
             dialog.Position = owner.Position;
+
+            dialog.MessageScroll.MaxHeight = Math.Max(120, owner.Bounds.Height - 160);
 
             await dialog.ShowDialog(owner);
             return dialog.Result;

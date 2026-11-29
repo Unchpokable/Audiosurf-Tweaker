@@ -64,8 +64,7 @@ The in-game plugin needs the proprietary Quest3D SDK and the DirectX June 2010 S
 - The **Quest3D SDK is private** and lives in
   [`Audiosurf-Tweaker/Quest3D-SDK`](https://github.com/Audiosurf-Tweaker/Quest3D-SDK). It is mounted
   at `TweakerPlugin/Quest3D-SDK` as a submodule with `update = none`, so public clones skip it; only
-  a workflow with the App token can check it out. `init-sdk.ps1` performs that checkout; without a
-  token the build continues without the in-game plugin (UI-only bundle).
+  a workflow with the App token can check it out. `init-sdk.ps1` performs that checkout.
 
 The release and nightly workflows initialize every public submodule with
 `git submodule update --init --recursive`; harness and Quest3D are `update = none`, so they are left
@@ -74,16 +73,26 @@ for the steps that own them.
 ### Hosted runner
 
 A hosted `windows-latest` runner builds the complete bundle: DirectX, ImGui, Detours and LuaJIT are
-submodules, and Quest3D is checked out through the App token. UI-only is what happens when the App
-values are missing — not a runner limitation. Verified: a full nightly built there in 11m49s. A
-self-hosted runner (`NIGHTLY_RUNNER` / the `runner` input) remains an option for faster builds or
-when the SDK must not live on GitHub.
+submodules, and Quest3D is checked out through the App token. A self-hosted runner
+(`NIGHTLY_RUNNER` / the `runner` input) may use an SDK installed on that runner. Both workflows
+require a successful in-game plugin build before publishing.
 
-### When the private repository is not available
+## Update bundles
 
-The workflows skip the SDK and build a UI-only bundle.
+`Pack-Update.ps1` records the build tag, source commit and file hashes in
+`TweakerUI/update-bundle.json` inside the ZIP. It also emits `update-release.json` as a release
+asset. Releases with this marker must attach exactly one ZIP. Tweaker reads the download URL
+and digest from the asset metadata, so the ZIP can be renamed independently of the release tag.
+The tag is the build identifier used for version comparison.
+
+The packer and Tweaker validate the required executables and native libraries against
+[`required-bundle-files.txt`](../../TweakerCore/Updates/required-bundle-files.txt). Maintain that
+list when changing the binaries shipped with the full bundle. Extract the first update-capable ZIP
+manually into its own directory.
 
 ## Nightly workflow
 
 The Nightly repository has no code, so its workflow is not mirrored from here: the source is kept
 as [`nightly.yml`](nightly.yml) and copied into that repository by hand. Keep the two identical.
+When rolling out the format, mirror the commit containing `Pack-Update.ps1` before enabling the
+new workflow in the Nightly repository. Manual builds of refs other than `main` publish as prereleases.

@@ -4,8 +4,11 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+
 using Avalonia.Threading;
+
 using TweakerCore.PluginInstall;
+using TweakerCore.Updates;
 using TweakerUI.Core.Dialogs;
 using TweakerUI.Views.Dialogs;
 
@@ -147,10 +150,37 @@ namespace TweakerUI.Core
             // connection flow makes afterwards (§6.4).
             var isFirstInstall = !PluginInstallation.IsInstalled(engine);
 
+            bool restoreMissing;
+            try
+            {
+                var missing = await Task.Run(() => PluginInstallation.MissingBundledContent(engine, PayloadDirectory));
+
+                restoreMissing = false;
+
+                if (missing.Count != 0)
+                {
+                    var choice = await ApplicationNotificationManager.Manager.AskForChoice("Restore missing plugin files?",
+                        "These bundled files are missing from Audiosurf:\n\n" + string.Join("\n", missing),
+                        "Restore files", "Keep missing", "Cancel update");
+
+                    if (choice != 0 && choice != 1)
+                        return false;
+
+                    restoreMissing = choice == 0;
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                Logger.Log("Plugin", error.ToString());
+                ApplicationNotificationManager.Manager.ShowError("Plugin", error.Message);
+
+                return false;
+            }
+
             var report = await RunWithGameClosedAsync(
                 isFirstInstall,
                 "Tweaker needs to update the plugin files inside Audiosurf, but the game is running.",
-                () => PluginInstallation.Install(engine, PayloadDirectory));
+                () => PluginInstallation.Install(engine, PayloadDirectory, restoreMissing));
 
             NotifyChanged();
 
@@ -213,13 +243,25 @@ namespace TweakerUI.Core
         internal static async Task SyncOnStartupAsync()
         {
             var engine = EngineDirectory;
-            if (engine == null || !PluginInstallation.IsInstalled(engine) || !Directory.Exists(PayloadDirectory))
+            if (engine == null || !PluginInstallation.IsInstalled(engine))
                 return;
 
-            if (!await Task.Run(() => PluginInstallation.NeedsUpdate(engine, PayloadDirectory)))
+            if (!Directory.Exists(PayloadDirectory))
                 return;
 
-            await InstallAsync();
+            try
+            {
+                var (build, error) = new UpdateService(AppPaths.AppDirectory).ReadResult();
+                var didUpdateTweaker = build != null && error == null;
+
+                if (didUpdateTweaker || await Task.Run(() => PluginInstallation.NeedsUpdate(engine, PayloadDirectory)))
+                    await InstallAsync();
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                Logger.Log("Plugin", error.ToString());
+                ApplicationNotificationManager.Manager.ShowError("Plugin", error.Message);
+            }
         }
 
         /// <summary>
@@ -326,6 +368,17 @@ namespace TweakerUI.Core
                 var saved = string.Join("\n", report.UpdatedWithBackup.Select(backup => $"{backup.RelativePath} -> {backup.BackupFileName}"));
                 Post(() => ApplicationNotificationManager.Manager.ShowInformation("Plugin updated",
                     $"Files you had changed were updated. Your versions were kept next to them:\n{saved}"));
+                return;
+            }
+
+            if (report.InstalledAlongside.Count > 0)
+            {
+                var names = string.Join("\n", report.InstalledAlongside.Select(variant =>
+                    $"{Path.GetFileName(variant.LocalPath)} → {Path.GetFileName(variant.BundledPath)}"));
+
+                Post(() => ApplicationNotificationManager.Manager.ShowInformation("Plugin content updated",
+                    "Your versions were kept. The bundled versions are available alongside them.\n" + names));
+
                 return;
             }
 

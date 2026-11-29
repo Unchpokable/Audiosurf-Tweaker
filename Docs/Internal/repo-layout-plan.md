@@ -49,7 +49,7 @@
 | 2.9 | Работа начинается после того, как работа по вкладке Skyboxes закоммичена; сейчас это выполнено. |
 | 2.10 | Сгенерированные файлы в корне (`out/meshes.csv`, `imgui.ini`, `smoke_overlay.cfg`) — мусор, удаляются из git. |
 | 2.11 | Скины — отдельный репозиторий `BundledSkins` и часть поставки: deploy копирует их в `Skins/` рядом с `TweakerUI.exe`. Новый скин — коммит в сабмодуле и бамп указателя. |
-| 2.12 | DirectX SDK (June 2010) — сабмодуль публичного архивного зеркала `testing-laboratory/DirectX-SDK-June2010`. Quest3D SDK — приватный репозиторий организации `Audiosurf-Tweaker/Quest3D-SDK`, подключённый сабмодулем с `update = none`; workflow инициализирует его токеном **GitHub App** (`actions/create-github-app-token`). Без App — сборка без плагина (UI-only) или self-hosted раннер с SDK вне GitHub. |
+| 2.12 | DirectX SDK (June 2010) — сабмодуль публичного архивного зеркала `testing-laboratory/DirectX-SDK-June2010`. Quest3D SDK — приватный репозиторий организации `Audiosurf-Tweaker/Quest3D-SDK`, подключённый сабмодулем с `update = none`. Workflow получает SDK через GitHub App или использует SDK на self-hosted раннере. |
 
 ---
 
@@ -310,12 +310,11 @@ jobs:
   копия в Nightly ведётся вручную (в репозитории без кода её нечем зеркалить);
 - триггер: `repository_dispatch` с `event_type: nightly` от зеркала после push в `main`,
   плюс ручной `workflow_dispatch`;
-- checkout зеркала `main`; `git submodule update --init --recursive` инициализирует все публичные
+- checkout SHA зеркала из dispatch или указанного вручную ref. `git submodule update --init --recursive` инициализирует все публичные
   сабмодули (компоненты, Detours, LuaJIT, DirectX SDK), а harness и Quest3D (`update = none`)
   остаются для своих шагов; затем `Scripts/Deploy.ps1`;
-- ассет `Audiosurf-Tweaker-Nightly-<yyyyMMdd>.zip`, обычный релиз (не pre-release — сам репозиторий
-  и есть экспериментальный канал); тег включает `GITHUB_RUN_NUMBER`, чтобы несколько сборок за
-  день не конфликтовали;
+- ассет `Audiosurf-Tweaker-Nightly-<yyyyMMdd>.zip`. Сборка `main` публикуется как обычный релиз,
+  а ручная сборка другого ref — как prerelease. Тег включает `GITHUB_RUN_NUMBER`;
 - один прогон за раз (`concurrency: nightly`, `cancel-in-progress: true`).
 
 **Public Release** — вручную в зеркале: `.github/workflows/public-release.yml`; входы `tag`,
@@ -326,10 +325,49 @@ jobs:
 репозиторий `Audiosurf-Tweaker/Quest3D-SDK`, подключённый сабмодулем с `update = none`;
 workflow получает короткоживущий токен **GitHub App** (`actions/create-github-app-token`,
 права `Contents: read` только на этот репозиторий) и передаёт его `Tools/ReleaseChannel/init-sdk.ps1`.
-Без App-переменных сборка продолжается без плагина (UI-only). Проверено: hosted `windows-latest`
-собрал полный nightly (11м49с) с `TweakerPlugin.dll` при настроенном App. Альтернатива — self-hosted
-раннер с SDK вне GitHub (`NIGHTLY_RUNNER` и вход `runner`); это же остаётся запасным вариантом, если
-SDK нужно убрать с GitHub (§9).
+Оба канала требуют `TweakerPlugin.dll` из текущей сборки. Hosted `windows-latest` собрал
+nightly за 11м49с при настроенном App. Для SDK вне GitHub используется self-hosted раннер
+(`NIGHTLY_RUNNER` и вход `runner`).
+
+#### Автообновление Tweaker
+
+Оба workflow добавляют ассет `update-release.json`. Он отмечает выпуски, подготовленные для
+автообновления. В ZIP лежит `TweakerUI/update-bundle.json` с идентификатором канала и сборки,
+SHA собранного коммита и хэшами поставляемых файлов. Первый ZIP с этим форматом пользователь
+распаковывает вручную в отдельный каталог.
+
+TweakerUI проверяет выбранный канал после запуска и показывает предложение установить сборку.
+Смена канала требует подтверждения с предупреждением об откате функционала в Stable или об
+экспериментальных функциях Nightly. `IUpdateProvider.VerifyAsync` проверяет скачанный артефакт
+средствами провайдера. Провайдер GitHub берёт адрес и SHA‑256 единственного ZIP из Release
+Assets API. Тег задаёт сравнимую версию сборки. Имя ZIP можно менять независимо от тега.
+Упаковщик и клиент проверяют комплект обязательных бинарников по общему
+[`required-bundle-files.txt`](../../TweakerCore/Updates/required-bundle-files.txt).
+
+Скачивание и проверка идут до закрытия Tweaker. Рабочая копия из `.update/package` применяет
+изменения после остановки основного процесса. Резервные копии и состояние транзакции в
+`.update` дают восстановить старую сборку, если операция прервалась. Для комплектных скинов
+индекс `Skins/.update-index.json` запоминает хэш установленного варианта. Изменённый файл
+остаётся под своим именем. Соседний вариант сохраняет расширение и обновляется по тому же пути.
+Перед установкой Tweaker предлагает восстановить отсутствующие файлы из поставки.
+
+Игровую копию обновляет существующий `PluginService`. Новые варианты Lua и скайбоксов
+устанавливаются рядом с изменёнными. Lua-вариант по умолчанию выключен, пока пользователь
+сам его не включит. Старые `.old` доступны в существующем сценарии восстановления скриптов.
+Ошибки чтения `.deploy.json` и пропущенные записи вариантов попадают в журнал Tweaker
+с путём и причиной. При ошибке чтения право на замену файлов считается неизвестным.
+
+22.11.2026, ветка `feature/automatic-updates`. Локально проверены 84 теста TweakerCore и 20 тестов
+моста через NUnit Console, снимки Settings в обеих темах и полная сборка Native AOT.
+Локальный ZIP прошёл подготовку и замену Windows-исполняемого файла с перезапуском Tweaker.
+Проверены восстановление удалённого скина и соседняя поставляемая копия изменённого скина.
+Предстоят Code Review, проверка скриптов и неба в игре и приёмка двух последовательных
+опубликованных сборок после синхронизации Nightly workflow.
+
+29.11.2026, правки по ревью. Прошли 90 профильных тестов и полная сборка Native AOT.
+Упаковщик отклонил поставку без `TweakerNative.dll`. В `windows-x64-full.zip` и его
+манифесте проверены все десять обязательных бинарников. Скачивание переименованного
+ассета проверено на тестовом ответе GitHub API.
 
 ### 4.5 Секреты и права (одно место)
 
@@ -337,7 +375,7 @@ SDK нужно убрать с GitHub (§9).
 |---|---|---|---|
 | `QUEST3D_APP_ID` (переменная) и `QUEST3D_APP_PRIVATE_KEY` (секрет) | личный репозиторий, зеркало и Nightly | один GitHub App: Contents+Workflows write на зеркале, Contents write на Nightly, Contents read на `Quest3D-SDK`; workflow минтит короткоживущие токены | постоянно |
 | `GITHUB_TOKEN` | зеркало, Nightly, контентные репозитории | `verify.yml`; релизы Nightly и Public Release; `Canvas` и `puzzlepro_hud` | штатно |
-| `NIGHTLY_RUNNER` (переменная) | Nightly | label self-hosted раннера с DirectX/Quest3D SDK; без неё — `windows-latest` (UI-only) | по мере надобности |
+| `NIGHTLY_RUNNER` (переменная) | Nightly | label self-hosted раннера с SDK. По умолчанию `windows-latest` с SDK через GitHub App | по мере надобности |
 | `QUEST3D_APP_ID` (переменная) и `QUEST3D_APP_PRIVATE_KEY` (секрет) | зеркало и Nightly (или org-значения) | GitHub App с `Contents: read` на `Quest3D-SDK`: workflow чекаутит приватный сабмодуль | по необходимости |
 
 Организация: разрешить создание репозиториев владельцу, отключить Actions там, где workflow нет,
@@ -523,7 +561,6 @@ repository public`. Это ограничение плана, а не ошибк
 | Прямой коммит в `main` организации ломает sync | branch protection, запрет force/удаления; sync падает видимо |
 | PAT без scope `workflow` не пушит `.github/workflows` | scope проверяется при выдаче токена; ошибка видна в логе |
 | Пользователи с выбранным `ODC_VolTex`/`OurDraftsCollides` | `PluginInstallation.RemoveDropped` удаляет нетронутые файлы, которых больше нет в бандле; у выбранного старого неба статус `missing`, надо выбрать `Canvas`; отразить в release notes |
-| Экспериментальная сборка без плагина | пометка «UI-only» в release notes; полная сборка — отдельное решение (§9) |
 | Расхождение указателя сабмодуля и содержимого | правило «бамп тем же PR»; `ShippedProjectsTests` и `ShippedSkiesTests` в CI |
 | Потеря локальных артефактов harness | бэкап до `git init`; артефакты пересобираются |
 | Line endings в новых репозиториях | `.gitattributes` (`* text=auto`) с первого коммита |
