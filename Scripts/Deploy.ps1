@@ -38,6 +38,11 @@
 .PARAMETER UpdateBuild
     Release tag. Omit for a local bundle identified by its source commit.
 
+.PARAMETER DistributionRoot
+    Folder that receives the bundle - the one that holds TweakerUI\ and the update manifest.
+    Default: <repository>\distr. Scripts\DeployExternal.ps1 passes a folder next to the repository
+    instead (see its help, and Docs\AgentWorkflow\development.md, for why that matters).
+
 .EXAMPLE
     .\Scripts\Deploy.ps1
 #>
@@ -46,13 +51,14 @@ param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     [ValidateSet('Stable', 'Nightly')][string]$UpdateChannel = 'Nightly',
-    [string]$UpdateBuild
+    [string]$UpdateBuild,
+    [string]$DistributionRoot
 )
 
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$distDir = Join-Path $repoRoot "distr"
+$distDir = if ($DistributionRoot) { $DistributionRoot } else { Join-Path $repoRoot "distr" }
 $tweakerUiProj = Join-Path $repoRoot "TweakerUI\TweakerUI.csproj"
 $legacyConverterProj = Join-Path $repoRoot "LegacyDataConverter\LegacyDataConverter.csproj"
 
@@ -174,7 +180,7 @@ Write-Host "    $devToolsPayload -> $devToolsRoot"
 
 Write-Host "==> Writing update bundle manifest"
 $manifestWriter = Join-Path $repoRoot "Tools/ReleaseChannel/Write-UpdateBundleManifest.ps1"
-& $manifestWriter -RepositoryRoot $repoRoot -Channel $UpdateChannel -Build $UpdateBuild
+& $manifestWriter -RepositoryRoot $repoRoot -DistributionRoot $distDir -Channel $UpdateChannel -Build $UpdateBuild
 
 # --- Summary ------------------------------------------------------------------------------------
 $stats = Get-ChildItem $distDir -Recurse -File | Measure-Object -Property Length -Sum

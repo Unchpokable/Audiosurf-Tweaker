@@ -89,7 +89,11 @@ IPC-мост **asbridge** и внутриигровой x86-модуль **Tweak
 
 - Полный билд — `Scripts/Deploy.ps1` / `Scripts/Deploy.sh`, отладочная поставка —
   парные `DeployDebug`. Они пересоздают `distr`; проверь, что там нет нужных
-  локальных материалов. Для локальной managed-проверки:
+  локальных материалов. Поставка вне рабочей папки — парные `DeployExternal`:
+  тот же бандл в `<repository>-Builds/distr` рядом с репозиторием, нужен, когда
+  корень рабочей папки помечен Low integrity и всё собранное внутри наследует
+  метку ([development.md](Docs/AgentWorkflow/development.md)). Для локальной
+  managed-проверки:
   `dotnet build TweakerUI/TweakerUI.csproj`;
   `dotnet run --project TweakerUI/TweakerUI.csproj` запускает приложение и нужен
   только когда запуск входит в проверку. Всю `.sln` не считай dotnet-only целью.

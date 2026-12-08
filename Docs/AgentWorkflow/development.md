@@ -11,6 +11,7 @@
 |---|---|---|
 | Полная release-поставка | `& .\Scripts\Deploy.ps1` | `./Scripts/Deploy.sh` |
 | Полная отладочная поставка | `& .\Scripts\DeployDebug.ps1` | `./Scripts/DeployDebug.sh` |
+| Поставка рядом с репозиторием | `& .\Scripts\DeployExternal.ps1` | `./Scripts/DeployExternal.sh` |
 | Локальный UI и связанные модели | `dotnet build TweakerUI/TweakerUI.csproj` | то же |
 | Запуск UI, когда нужен проверке | `dotnet run --project TweakerUI/TweakerUI.csproj` | то же |
 | Отдельная managed-модель | `dotnet build TweakerCore/TweakerCore.csproj` | то же, подставь нужный проект |
@@ -21,6 +22,17 @@ DeployDebug — managed UI с CoreCLR и PDB, twllink остаётся AOT. Lega
 в обоих случаях Release через полный MSBuild, найденный vswhere. Не называй
 dotnet build всей `.sln` рабочей заменой: LegacyDataConverter требует полного MSBuild.
 Локальные build/run, NUnit и UiStand используют managed-сборки.
+
+`DeployExternal` собирает тот же бандл, но в `<repository>-Builds/distr` рядом с
+репозиторием: скрипт передаёт `Deploy.ps1 -DistributionRoot` (для bash —
+`TWEAKER_DIST_DIR`) и заодно адресует туда `update-bundle.json`. Это нужно, когда
+корень рабочей папки получил метку целостности Low (mandatory integrity label,
+`S-1-16-4096`, «IL 0x1000»), как её ставит окружение вроде DeepSeek Harness: метка
+наследуется всеми объектами внутри, включая `distr`, и собранный `TweakerUI.exe`
+не может писать в пользовательские файлы Medium. Папка рядом метку не наследует.
+Что не переезжает: промежуточные `bin`/`obj` и деревья CMake остаются в
+репозитории (они не поставляются); `distr` в репозитории скрипт не трогает. Папка
+вне рабочей папки, поэтому нужен сеанс с полным доступом к файлам.
 
 `QuickPlayerCore` через `TweakerNative.targets` собирает обязательную x64 helper DLL
 и переносит её вместе с лицензиями в выход потребителя, включая publish и тесты.

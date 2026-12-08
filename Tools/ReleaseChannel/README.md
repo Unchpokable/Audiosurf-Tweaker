@@ -80,6 +80,8 @@ require a successful in-game plugin build before publishing.
 ## Update bundles
 
 Both Deploy scripts write `TweakerUI/update-bundle.json` with the source commit and file hashes.
+`Scripts/DeployExternal.ps1`/`.sh` write the same manifest into the bundle they build beside the
+repository instead of `distr/` (see `development.md` for why).
 A local bundle checks Nightly by default and can accept a published update from the selected
 channel. The release workflows pass the channel and tag to Deploy before packaging.
 
