@@ -82,8 +82,16 @@ using call_hook_fn = bool (*)(A3d_Channel* channel, void* user, phase when);
 // opinion leave it at 0 and get subscription order.
 bool subscribe(A3d_Channel* channel, A3d_ChannelGroup* group, call_hook_fn hook, void* user, std::uint64_t order = 0) noexcept;
 
+using original_call_fn = void(__fastcall*)(A3d_Channel*, void*);
+using call_wrapper_fn = void (*)(A3d_Channel*, void*, void*, original_call_fn) noexcept;
+
+// One native wrapper per instance. It forwards to the original with the supplied edx argument,
+// after the before subscribers have agreed to let the call run. Its scope ends before after
+// subscribers run. Removed through the same user key as a normal subscription.
+bool subscribe_wrapper(A3d_Channel* channel, A3d_ChannelGroup* group, call_wrapper_fn wrap, void* user) noexcept;
+
 // Asks `order_of` for every subscriber's key again and re-sorts each channel's subscribers by it.
-// For when the order the keys stand for changed - the user reordered scripts. Cold.
+// Wrappers have no user order. For when the user reordered scripts. Cold.
 using order_fn = std::uint64_t (*)(void* user);
 void reorder(order_fn order_of) noexcept;
 

@@ -22,15 +22,21 @@ constexpr std::size_t k_prefix_slots = 2;
 // lives in, so over-copying can never touch an unmapped page.
 constexpr std::size_t k_max_slots = 128;
 
-using call_channel_fn = void(__fastcall*)(A3d_Channel* self, void* edx);
+using tw::framework::channel_shim::original_call_fn;
 
 struct subscriber {
-    // Null once the subscriber is gone but its binding is still being dispatched - see `in_flight`.
+    // Both callbacks are null once a subscriber is gone but its binding is still being dispatched.
     tw::framework::channel_shim::call_hook_fn hook;
     void* user;
     // Lower runs first; see subscribe() in the header.
     std::uint64_t order;
+    tw::framework::channel_shim::call_wrapper_fn wrap = nullptr;
 };
+
+bool live(const subscriber& sub) noexcept
+{
+    return sub.hook != nullptr || sub.wrap != nullptr;
+}
 
 // After every subscriber whose key is not greater: equal keys keep the order they subscribed in.
 void add_subscriber(std::vector<subscriber>& list, const subscriber& entry)
@@ -45,7 +51,7 @@ struct binding {
     // moment it is needed is inside that group's teardown - see remove_all_in() in the header.
     A3d_ChannelGroup* group;
     void** original_vtable;
-    call_channel_fn original_call;
+    original_call_fn original_call;
     // Small by construction - one or two in practice, and only ever as many as there are scripts
     // watching the same node. A flat vector beats anything cleverer at this size, and the whole
     // point of the per-object vtable copy is that channels nobody watches are not in this list at
@@ -161,7 +167,7 @@ bool has_live_subscribers(const binding* item) noexcept
         return true;
     }
 
-    return std::ranges::any_of(item->subscribers, [](const subscriber& sub) { return sub.hook != nullptr; });
+    return std::ranges::any_of(item->subscribers, live);
 }
 
 // Takes a binding off its channel: the original vptr goes back now, the subscribers are dropped, and
@@ -178,7 +184,7 @@ void retire(binding* item, std::size_t index) noexcept
     }
 
     for(subscriber& sub : item->subscribers) {
-        sub.hook = nullptr;
+        sub = {};
     }
     item->pending.clear();
     item->retired = true;
@@ -193,14 +199,13 @@ bool drop_user(binding* item, void* user) noexcept
         return true;
     }
 
-    const auto it = std::ranges::find_if(item->subscribers, [user](const subscriber& sub) { return sub.hook != nullptr && sub.user == user; });
+    const auto it = std::ranges::find_if(item->subscribers, [user](const subscriber& sub) { return live(sub) && sub.user == user; });
     if(it == item->subscribers.end()) {
         return false;
     }
 
     if(item->in_flight > 0) {
-        it->hook = nullptr;
-        it->user = nullptr;
+        *it = {};
         item->compact = true;
     }
     else {
@@ -222,7 +227,7 @@ void settle(binding* item) noexcept
     }
 
     if(item->compact) {
-        std::erase_if(item->subscribers, [](const subscriber& sub) { return sub.hook == nullptr; });
+        std::erase_if(item->subscribers, [](const subscriber& sub) { return !live(sub); });
         item->compact = false;
     }
 
@@ -248,7 +253,7 @@ void __fastcall shim_call_channel(A3d_Channel* self, void* edx)
     binding* item = reinterpret_cast<binding**>(*reinterpret_cast<void***>(self))[-2];
 
     // Taken before anything can run: everything below may retire this binding.
-    const call_channel_fn original = item->original_call;
+    const original_call_fn original = item->original_call;
 
     ++item->in_flight;
 
@@ -259,8 +264,12 @@ void __fastcall shim_call_channel(A3d_Channel* self, void* edx)
     // By index, and over a copy of each entry: while in flight the list keeps its size, but an entry
     // can be marked gone between two iterations.
     bool proceed = true;
+    const subscriber* wrapper = nullptr;
     for(std::size_t i = 0; i < item->subscribers.size(); ++i) {
         const subscriber sub = item->subscribers[i];
+        if(sub.wrap != nullptr) {
+            wrapper = &item->subscribers[i];
+        }
         if(sub.hook != nullptr && !sub.hook(self, sub.user, tw::framework::channel_shim::phase::before)) {
             proceed = false;
         }
@@ -269,7 +278,13 @@ void __fastcall shim_call_channel(A3d_Channel* self, void* edx)
     // Suppression is an OR: any one subscriber can take the call away, and the `after` phase goes
     // with it - it means "the original has returned", which is not true here.
     if(proceed) {
-        original(self, edx);
+        // A later before subscriber can have removed the wrapper. The slot stays readable until settle().
+        if(wrapper != nullptr && wrapper->wrap != nullptr) {
+            wrapper->wrap(self, edx, wrapper->user, original);
+        }
+        else {
+            original(self, edx);
+        }
 
         for(std::size_t i = 0; i < item->subscribers.size(); ++i) {
             const subscriber sub = item->subscribers[i];
@@ -283,13 +298,9 @@ void __fastcall shim_call_channel(A3d_Channel* self, void* edx)
         settle(item);
     }
 }
-} // namespace
-
-namespace tw::framework::channel_shim
+bool subscribe_impl(A3d_Channel* channel, A3d_ChannelGroup* group, const subscriber& entry) noexcept
 {
-bool subscribe(A3d_Channel* channel, A3d_ChannelGroup* group, call_hook_fn hook, void* user, std::uint64_t order) noexcept
-{
-    if(channel == nullptr || hook == nullptr) {
+    if(channel == nullptr || !live(entry)) {
         return false;
     }
 
@@ -297,7 +308,11 @@ bool subscribe(A3d_Channel* channel, A3d_ChannelGroup* group, call_hook_fn hook,
     // which silently stole the first script's subscription the moment a second one asked for the
     // same channel - the exact case a user with several scripts installed runs into.
     if(binding* existing = find_binding(channel); existing != nullptr) {
-        const subscriber entry { hook, user, order };
+        const auto wrapper = [](const subscriber& sub) { return sub.wrap != nullptr; };
+        if(entry.wrap != nullptr && (std::ranges::any_of(existing->subscribers, wrapper) || std::ranges::any_of(existing->pending, wrapper))) {
+            return false;
+        }
+
         if(existing->in_flight > 0) {
             existing->pending.push_back(entry);
         }
@@ -339,8 +354,8 @@ bool subscribe(A3d_Channel* channel, A3d_ChannelGroup* group, call_hook_fn hook,
     item->channel = channel;
     item->group = group;
     item->original_vtable = original;
-    item->original_call = reinterpret_cast<call_channel_fn>(original[k_call_channel_slot]);
-    item->subscribers.push_back(subscriber { hook, user, order });
+    item->original_call = reinterpret_cast<original_call_fn>(original[k_call_channel_slot]);
+    item->subscribers.push_back(entry);
     item->block = block;
     item->slots = slots;
 
@@ -355,6 +370,19 @@ bool subscribe(A3d_Channel* channel, A3d_ChannelGroup* group, call_hook_fn hook,
     g_bindings.push_back(item);
 
     return true;
+}
+} // namespace
+
+namespace tw::framework::channel_shim
+{
+bool subscribe(A3d_Channel* channel, A3d_ChannelGroup* group, call_hook_fn hook, void* user, std::uint64_t order) noexcept
+{
+    return subscribe_impl(channel, group, { hook, user, order });
+}
+
+bool subscribe_wrapper(A3d_Channel* channel, A3d_ChannelGroup* group, call_wrapper_fn wrap, void* user) noexcept
+{
+    return subscribe_impl(channel, group, { nullptr, user, 0, wrap });
 }
 
 void unsubscribe(A3d_Channel* channel, void* user) noexcept
@@ -414,7 +442,9 @@ void reorder(order_fn order_of) noexcept
             }
         }
         for(subscriber& sub : item->pending) {
-            sub.order = order_of(sub.user);
+            if(sub.hook != nullptr) {
+                sub.order = order_of(sub.user);
+            }
         }
 
         if(item->in_flight > 0) {
@@ -433,9 +463,9 @@ int subscriber_count(A3d_Channel* channel) noexcept
         return 0;
     }
 
-    const auto live = std::ranges::count_if(item->subscribers, [](const subscriber& sub) { return sub.hook != nullptr; });
+    const auto live_count = std::ranges::count_if(item->subscribers, live);
 
-    return static_cast<int>(live + static_cast<std::ptrdiff_t>(item->pending.size()));
+    return static_cast<int>(live_count + static_cast<std::ptrdiff_t>(item->pending.size()));
 }
 
 int remove_all_in(A3d_ChannelGroup* group) noexcept

@@ -7,6 +7,7 @@
 #include "lua/api/api_hooks.hxx"
 #include "lua/api/api_hud.hxx"
 #include "lua/lua_config.hxx"
+#include "lua/lua_d3d.hxx"
 #include "lua/lua_diag.hxx"
 #include "lua/lua_log.hxx"
 #include "lua/lua_registry.hxx"
@@ -89,6 +90,7 @@ void initialize() noexcept
     // The other half of the group registry's job: a subscription whose group went away is put back
     // into waiting rather than left pointing at freed memory, and attached again when it returns.
     tw::lua::api::install_engine_listeners();
+    tw::lua::d3d::initialize();
 
     tw::lua::registry::load_all(directory);
 
@@ -103,6 +105,7 @@ void shutdown() noexcept
 
     // Vtables first: the thunk they point at lives in this image, and a channel still routed
     // through it after the VM is gone would call into a dispatcher with no state behind it.
+    tw::lua::d3d::shutdown();
     tw::lua::api::clear_subscriptions();
 
     tw::lua::sched::shutdown();

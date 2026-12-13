@@ -35,6 +35,7 @@ draw_indexed_primitive_fn o_draw_indexed_primitive = nullptr;
 
 tw::framework::d3d9::ui_plugin_draw_fn g_ui_draw = nullptr;
 tw::framework::d3d9::draw_intercept_fn g_draw_intercept = nullptr;
+tw::framework::d3d9::draw_probe_fn g_draw_probe = nullptr;
 
 // Registration happens once, at plugin load, from the single startup thread; the vectors are
 // read-only from then on. Same shape and same reasoning as wndproc_hub's subscriber vectors: a
@@ -603,13 +604,27 @@ bool intercept_draw(LPDIRECT3DDEVICE9 p_device)
     return handled;
 }
 
+template<typename TSubmit>
+HRESULT submit_game_draw(IDirect3DDevice9* device, TSubmit submit) noexcept
+{
+    if(device == g_bound_device && g_draw_probe != nullptr && !g_in_draw_intercept && !g_in_overlay_pass) [[unlikely]] {
+        return g_draw_probe(device, g_stage_texture[0], &submit, [](void* context) noexcept -> HRESULT {
+            return (*static_cast<TSubmit*>(context))();
+        });
+    }
+
+    return submit();
+}
+
 long __stdcall hk_draw_primitive(LPDIRECT3DDEVICE9 p_device, D3DPRIMITIVETYPE primitive_type, UINT start_vertex, UINT primitive_count)
 {
     if(intercept_draw(p_device)) {
         return D3D_OK;
     }
 
-    return o_draw_primitive(p_device, primitive_type, start_vertex, primitive_count);
+    return submit_game_draw(p_device, [&] {
+        return o_draw_primitive(p_device, primitive_type, start_vertex, primitive_count);
+    });
 }
 
 long __stdcall hk_draw_indexed_primitive(LPDIRECT3DDEVICE9 p_device,
@@ -624,8 +639,10 @@ long __stdcall hk_draw_indexed_primitive(LPDIRECT3DDEVICE9 p_device,
         return D3D_OK;
     }
 
-    return o_draw_indexed_primitive(
-        p_device, primitive_type, base_vertex_index, min_vertex_index, num_vertices, start_index, primitive_count);
+    return submit_game_draw(p_device, [&] {
+        return o_draw_indexed_primitive(
+            p_device, primitive_type, base_vertex_index, min_vertex_index, num_vertices, start_index, primitive_count);
+    });
 }
 
 // There is deliberately no IDirect3DDevice9::Release hook.
@@ -919,6 +936,11 @@ void attach_draw_interceptor(draw_intercept_fn fn)
 void detach_draw_interceptor()
 {
     g_draw_intercept = nullptr;
+}
+
+void attach_draw_probe(draw_probe_fn fn) noexcept
+{
+    g_draw_probe = fn;
 }
 
 void initialize() noexcept

@@ -78,4 +78,10 @@ using draw_intercept_fn = bool (*)(IDirect3DDevice9* device, IDirect3DBaseTextur
 
 void attach_draw_interceptor(draw_intercept_fn fn);
 void detach_draw_interceptor();
+
+// Optional diagnostic wrapper around a game draw that the interceptor let through. The
+// continuation and its arguments live for this call only. Forward exactly once.
+using draw_submit_fn = HRESULT (*)(void*) noexcept;
+using draw_probe_fn = HRESULT (*)(IDirect3DDevice9*, IDirect3DBaseTexture9*, void*, draw_submit_fn) noexcept;
+void attach_draw_probe(draw_probe_fn fn) noexcept;
 } // namespace tw::framework::d3d9
