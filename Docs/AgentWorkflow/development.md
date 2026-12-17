@@ -50,6 +50,13 @@ ImGui, Detours и LuaJIT — сабмодули; Quest3D SDK — приватн�
 
 ## Native-пресеты и оболочки
 
+Если рабочая папка Windows помечена Low Integrity, для прямых вызовов CMake
+указывай отдельное дерево `-B` в соседней `../Audiosurf-Tweaker-Builds`
+относительно корня репозитория. Это относится и к диагностическим DLL.
+Например, из `TweakerPlugin/` выполни
+`cmake --preset x86-release -B ../../Audiosurf-Tweaker-Builds/plugin/x86-release`,
+затем передай тот же каталог в `cmake --build`.
+
 В `TweakerPlugin/` окружение для Ninja нужно подготовить **в том же процессе
 cmd** через `vcvarsall.bat amd64_x86`: host x64, target x86. Пресеты объявляют
 toolset/architecture как external. Не используй `x86` вместо `amd64_x86`.
