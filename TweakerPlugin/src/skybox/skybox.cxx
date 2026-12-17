@@ -830,10 +830,6 @@ reload_outcome poll_reload(bool watch) noexcept
     // this is the one call per frame that happens on the render thread outside any interception.
     sprites::prepare(g_device);
 
-    // Destroys the futures of compiles nobody is waiting for any more - a sky switched away from
-    // while it was building. Free when there are none, which is almost always.
-    tw::plugin::bg_work::poll();
-
     // Half a second between stats. Often enough that saving the file and alt-tabbing back feels
     // immediate, rare enough that a filesystem call is not part of every frame - and, with `watch`,
     // not part of any frame at all while nobody is looking.

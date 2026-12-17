@@ -595,6 +595,18 @@ namespace TweakerUI.ViewModels
                 var reloaded = result.Success && result.Build?.Installed != null && ScriptsOverlayBridge.IsLive;
                 if (reloaded)
                     ScriptsOverlayBridge.Reload(new[] { Path.GetFileName(result.Build.Installed) });
+                else if (result.Success && result.Build?.Installed != null && !GameProcessService.IsRunning)
+                {
+                    try
+                    {
+                        GameScripts.ReconcileApprovals(game, new[] { Path.GetFileName(result.Build.Installed) });
+                    }
+                    catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
+                    {
+                        ApplicationNotificationManager.Manager.ShowWarning("Script Dev",
+                            "Could not update script approvals: " + exception.Message);
+                    }
+                }
 
                 row.ShowResult(result, DateTime.Now, reloaded);
                 if (result.Build != null)

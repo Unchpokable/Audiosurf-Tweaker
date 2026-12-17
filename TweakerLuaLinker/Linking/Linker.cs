@@ -75,7 +75,7 @@ namespace TweakerLuaLinker.Linking
 
             var embeds = ReadEmbeds(projectRoot, manifest, bag);
             var graph = ModuleGraph.Build(projectRoot, bag);
-            ApiChecker.Check(graph.Loaded, api, manifest.Api, bag);
+            ApiChecker.Check(graph.Loaded, api, manifest.Api, manifest.Requires, bag);
 
             string? bundle = null;
             string? map = null;
@@ -154,6 +154,8 @@ namespace TweakerLuaLinker.Linking
             w.Own($"-- @version     {manifest.Version}");
             w.Own($"-- @description {manifest.Description}");
             w.Own($"-- @api         {manifest.Api}");
+            foreach (var requirement in manifest.Requires)
+                w.Own($"-- @requires    {requirement}");
             w.Own($"-- @bundle      twllink {ToolVersion}, {modules.Count} {(modules.Count == 1 ? "module" : "modules")}");
             w.Own("");
             w.Own($"local {ModulesTable}, {CacheTable}, {LoadingMark} = {{}}, {{}}, {{}}");

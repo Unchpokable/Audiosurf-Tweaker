@@ -84,11 +84,28 @@ namespace TweakerCore.Tests.Scripting
         }
 
         [Test]
-        public void AByteOrderMarkHidesTheHeaderAsItDoesInThePlugin()
+        public void ABomIsParsedAndStillAffectsTheApprovalHash()
         {
-            File.WriteAllText(_game.ScriptPath("demo.lua"), "-- @name Demo\n", new UTF8Encoding(true));
+            const string text = "-- @name Demo\n-- @api 5\n-- @requires direct3d\n";
+            var path = _game.ScriptPath("demo.lua");
+            File.WriteAllText(path, text, new UTF8Encoding(true));
+            var withBom = ScriptHeader.ReadSnapshot(path);
+            File.WriteAllText(path, text, new UTF8Encoding(false));
+            var withoutBom = ScriptHeader.ReadSnapshot(path);
 
-            Assert.That(ScriptHeader.Read(_game.ScriptPath("demo.lua")).Name, Is.EqualTo("demo"));
+            Assert.That(withBom.Header.Name, Is.EqualTo("Demo"));
+            Assert.That(withBom.Header.Requirements, Is.EqualTo(ScriptRequirements.Direct3D));
+            Assert.That(withBom.Hash, Is.Not.EqualTo(withoutBom.Hash));
+        }
+
+        [TestCase("")]
+        [TestCase("future")]
+        [TestCase("direct3d future")]
+        public void AnUnrecognizedRequirementIsReportedAlongsideARecognizedCapability(string value)
+        {
+            var header = Read($"-- @api 5\r\n-- @requires \t{value}\r\n-- @requires direct3d\n-- @requires direct3d\n");
+            Assert.That(header.Requirements, Is.EqualTo(ScriptRequirements.Direct3D));
+            Assert.That(header.RequirementError, Is.Not.Null);
         }
 
         [Test]

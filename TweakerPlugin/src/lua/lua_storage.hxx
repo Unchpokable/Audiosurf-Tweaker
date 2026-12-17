@@ -43,6 +43,17 @@ void shutdown() noexcept;
 //
 // `out` stays valid until the next call into this module.
 bool read(int owner, std::string_view name, std::string_view& out, std::string& error) noexcept;
+// A ready copy of the script-visible bytes has an empty path. A disk-backed request carries
+// its path and an invalidation flag shared with the script thread to detect writes and removals.
+struct read_request {
+    std::string bytes;
+    std::filesystem::path path;
+    std::shared_ptr<std::atomic_bool> invalidated;
+};
+// On the script thread, capture the in-memory file or a deferred read without listing its folder.
+[[nodiscard]] read_request snapshot_read(int owner, std::string_view name, std::string& error);
+// On a worker, resolve the deferred path into bytes or report a stale or unreadable file.
+[[nodiscard]] bool read_snapshot(read_request& request, std::string& error);
 bool write(int owner, std::string_view name, std::string_view bytes, std::string& error) noexcept;
 [[nodiscard]] bool exists(int owner, std::string_view name) noexcept;
 bool remove(int owner, std::string_view name, std::string& error) noexcept;

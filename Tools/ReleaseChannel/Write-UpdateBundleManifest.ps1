@@ -2,7 +2,11 @@
 param(
     [Parameter(Mandatory)][string]$RepositoryRoot,
     [ValidateSet('Stable', 'Nightly')][string]$Channel = 'Nightly',
-    [string]$Build
+    [string]$Build,
+    # The bundle's own folder - the one Deploy calls its distribution root, holding TweakerUI\.
+    # Scripts\DeployExternal.ps1 builds outside the repository and passes it; the default keeps the
+    # release tooling pointing at <repository>\distr.
+    [string]$DistributionRoot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,7 +29,12 @@ if ($Build) {
     $Build = "local-$commit"
 }
 
-$root = Join-Path $repository 'distr/TweakerUI'
+$distRoot = if ($DistributionRoot) {
+    (Resolve-Path -LiteralPath $DistributionRoot).Path
+} else {
+    Join-Path $repository 'distr'
+}
+$root = Join-Path $distRoot 'TweakerUI'
 $requiredFiles = Join-Path $repository 'TweakerCore/Updates/required-bundle-files.txt'
 foreach ($line in Get-Content -LiteralPath $requiredFiles -Encoding utf8) {
     $required = $line.Trim()

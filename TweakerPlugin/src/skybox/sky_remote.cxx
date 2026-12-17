@@ -5,7 +5,7 @@
 #include "skybox/skybox.hxx"
 #include "skybox/skybox_config.hxx"
 
-#include "ui/wire_text.hxx"
+#include "framework/wire_text.hxx"
 
 namespace
 {
@@ -100,8 +100,8 @@ void full()
     for(const auto& entry : entries) {
         std::string line = std::format("SKY_ENTRY {} {} {}",
             tw::skybox::config::kind_key(entry.kind),
-            tw::ui::wire::percent_encode(entry.id),
-            tw::ui::wire::percent_encode(entry.display_name));
+            tw::framework::wire::percent_encode(entry.id),
+            tw::framework::wire::percent_encode(entry.display_name));
 
         if(entry.face_size > 0) {
             line += ' ';
@@ -146,7 +146,7 @@ void handle_op(std::string_view op, std::string_view rest)
         const auto id = token(rest);
 
         if(kind.has_value() && !id.empty() && token(rest).empty()) {
-            auto decoded = tw::ui::wire::percent_decode(id);
+            auto decoded = tw::framework::wire::percent_decode(id);
 
             if(decoded.find('\0') == std::string::npos) {
                 post({ command_kind::select, false, *kind, std::move(decoded) });
@@ -263,11 +263,11 @@ std::string describe()
     }
 
     std::string line = std::format(
-        "{} {} {} {}", is_enabled() ? "true" : "false", config::kind_key(selected.kind), tw::ui::wire::percent_encode(selected.id), name);
+        "{} {} {} {}", is_enabled() ? "true" : "false", config::kind_key(selected.kind), tw::framework::wire::percent_encode(selected.id), name);
 
     if(current.state == load_state::failed && !current.message.empty()) {
         line += ' ';
-        line += tw::ui::wire::percent_encode(tw::ui::wire::first_line(current.message));
+        line += tw::framework::wire::percent_encode(tw::framework::wire::first_line(current.message));
     }
 
     return line;

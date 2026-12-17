@@ -7,19 +7,20 @@
 // outside a process with a Scripts\ folder, and folding it into the overlay's cosmetic settings would
 // put it in a file shared with smoke_test.
 //
-// Only the exceptions are stored. A script that has never been touched is enabled, so dropping a new
-// .lua into Scripts\ makes it run - which is what someone who just downloaded one expects - and
-// removing a script leaves at worst a stale line naming a file that no longer exists.
+// The registry applies these switches and checks the exact file hash for restricted scripts.
 namespace tw::lua::config
 {
 // No-op when the file is missing, leaving every script enabled. `path` is remembered for save().
 void load(const std::filesystem::path& path);
 
 // Writes the current set out. Called after each toggle, which is cold - a toggle is a click.
-void save();
+bool save();
+[[nodiscard]] bool has_unsaved_changes() noexcept;
 
 [[nodiscard]] bool enabled(std::string_view file) noexcept;
-void set_enabled(std::string_view file, bool value);
+void set_enabled(std::string_view file, bool value, std::string_view approved_hash = {});
+[[nodiscard]] std::optional<std::string_view> approval(std::string_view file);
+[[nodiscard]] bool revoke_absent(std::span<const std::string> present);
 
 // The order scripts run in, as the user set it: file names, top first, one `order=` line each
 // (Docs/Internal/script-coexistence.md §3.1). Empty until the user has reordered anything -

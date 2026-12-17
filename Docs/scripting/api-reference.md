@@ -710,6 +710,224 @@ The names of the script's files, sorted.
 
 ---
 
+## Direct3D 9
+
+### `tw.dx`
+
+Available to approved scripts with `@api 6` or later and `@requires direct3d`.
+The device pointer is borrowed for one callback. Copy any values you need
+later and keep the pointer within the callback.
+
+### `tw.dx.on_frame(fn)`
+
+Registers `fn(device, state)` for the main gameplay render pass. It runs
+after the world and before the stock HUD. Register during script load or
+in `tw.on_ready`. The plugin skips frames while the device is unavailable.
+Use `tw.on_frame` for ImGui HUD drawing.
+
+`device` is a typed Win32 `IDirect3DDevice9*`. The exposed COM methods are
+`device.lpVtbl.GetViewport(device, viewport)`,
+`GetRenderState(device, state, value)`,
+`GetSamplerState(device, sampler, state, value)` and
+`DrawPrimitiveUP(device, primitive, count, vertices, stride)`.
+They return a signed HRESULT. Direct COM drawing leaves its side effects
+to the caller. The scoped draw below preserves stream 0.
+API 9 also describes `device.lpVtbl.GetTransform(device, kind, matrix)`
+for copying the current world, view or projection matrix.
+
+### `tw.dx.object3d_ch(group, name_or_index)` → Object3DChannel
+
+API 7. Addresses a concrete Quest3D **3D Object** by group and channel name
+or by the zero-based index of the channel within that group. Use an index
+when names repeat. A subscription waits for its group to load and
+reattaches when that group is recreated.
+API 8 also accepts concrete **ImportObject** channels whose surfaces draw
+through the same geometry renderer.
+
+### `object:on_draw(fn)`
+
+Registers `fn(device, state)` during script load or in `tw.on_ready`.
+The callback runs at the first call to the supported geometry renderer in each execution
+of the object. Its settings apply to that object's geometry drawn through
+`ObjectData::StreamVertexData`, including subclasses that call the same
+method. The renderer can still cull geometry after the callback. A separate
+pass such as a reflection or a preview can invoke the same object again.
+
+Object StateStack accepts `FILLMODE` (solid or wireframe) and pixel
+sampler `MINFILTER`, `MAGFILTER`, and `MAXANISOTROPY`. API 8 adds
+`MIPFILTER` for point or linear mip filtering, or 0 to disable mip filtering.
+It validates each
+request and applies it before the game's draw after the callback returns
+successfully. COM getters inside the callback read the current device state,
+so queued settings become visible to the game's draw later. With several
+subscribers, the last successful request for each state wins in script
+run order. An error drops that handler's requests. The game gets its
+previous values back after each draw.
+
+An object callback has a borrowed device pointer for queries.
+`state:diffuse()` and `state:draw_primitive_up(...)` are frame operations.
+The game's original draw proceeds regardless of the Lua return value.
+
+```lua
+local dx = tw.dx
+local c = dx.constants
+dx.object3d_ch("RenderCommon", 3573):on_draw(function(device, state)
+    state:render_state(c.FILLMODE, c.FILL_WIREFRAME)
+end)
+```
+
+### `tw.dx.structs`
+
+FFI constructors for the views and vertex data used by this API.
+
+### `tw.dx.structs.viewport()`
+
+Returns a `D3DVIEWPORT9[1]`. Read its fields from index 0 after a
+successful `GetViewport`.
+
+### `tw.dx.structs.dword()`
+
+Returns a `uint32_t[1]` output buffer for `GetRenderState` and
+`GetSamplerState`. Read the result at index 0.
+
+### `tw.dx.structs.vertices(count)`
+
+Creates a zero-initialized array with `count` pretransformed vertices.
+The indices start at zero. Each vertex has `x`, `y`, `z`, `rhw`
+and `color` fields. The color uses D3D9 ARGB byte order.
+
+### `tw.dx.structs.matrix()`
+
+API 9. Creates a `D3DMATRIX[1]` output buffer for `GetTransform`.
+After a successful call, read `matrix[0].m[row][column]` with zero-based
+indices.
+
+### `state:render_state(state, value)` / `state:sampler_state(sampler, state, value)`
+
+Temporarily changes one render state or a sampler state on pixel sampler
+0–15. In `tw.dx.on_frame` the change takes effect immediately and the
+StateStack restores saved values before the next callback, including on
+a Lua error. In `object:on_draw` success means the request was queued for
+the object's draw. These methods return a signed HRESULT and return a
+negative value after the StateStack has expired.
+
+### `state:max_anisotropy()`
+
+API 8. Returns the device's maximum anisotropy for 2D texture minification.
+Returns 1 if anisotropic minification is unavailable, or 0 if the StateStack
+has expired. Use it to cap a value for `MAXANISOTROPY`.
+
+### `state:diffuse()`
+
+Temporarily switches to fixed-function rendering for pretransformed
+diffuse vertices. It saves the shader bindings, vertex declaration and
+touched texture-stage state. Returns 0 on success.
+
+### `tw.dx.compile_shader(source, options)` → ShaderJob or nil, reason
+### `tw.dx.compile_shader_file(name, options)` → ShaderJob or nil, reason
+
+API 9. Starts background HLSL compilation with entry point `main`.
+Set `options.profile` to `"ps_3_0"`, `"vs_3_0"`, or `"ps_2_0"`.
+Source is limited to 1 MiB. Keep shader definitions in a single source
+file or string. Lua shaders have no `#include` resolver.
+
+The file form accepts a name in this script's `tw.storage` folder. A
+cached value is copied when the job is submitted, including writes that
+are still pending. For an uncached file, the snapshot starts when the worker
+opens it. An edit made externally before that open can be picked up. A
+script's `tw.storage` write or removal before the read completes fails
+the request. Submit the source string to compile bytes you already hold.
+A submission can fail immediately if the inputs or job limits prevent
+queueing it. Cancel obsolete jobs when recompiling.
+
+### `job:poll()` → status, diagnostics
+
+API 9. Checks the job without waiting. Status is `"pending"`, `"ready"`,
+`"failed"` or `"cancelled"`. Diagnostics are a string if the compiler
+reported an error or warning, or `nil`. `"ready"` means bytecode is
+available. Pass the same job to `state:shader(job)` to use it.
+
+### `job:cancel()` → boolean
+
+API 9. Discards an in-flight job or a compiled shader. Returns true if
+the job was still held. An active compiler call can finish in the
+background and keeps occupying a compiler slot until it exits. Keep the
+job handle while using it. The plugin releases jobs whose handles are
+collected and clears a script's outstanding jobs when it unloads.
+
+### `state:shader(job)` → HRESULT
+
+API 9. Binds the job's pixel or vertex shader for the current callback or
+object draw. The first call for each device creates the actual D3D9 shader
+on the render thread. A negative HRESULT means the shader is unavailable
+or the device rejected it. In `object:on_draw`, success queues the
+shader change to apply after the callback returns successfully.
+That draw holds its own shader reference until it finishes, even if the
+job is cancelled after queuing the binding.
+
+Match the shader inputs to the game's geometry and the other shader stage.
+On the hardware pipeline, pair `ps_3_0` with `vs_3_0` and matching
+semantics. A `ps_2_0` shader can be used to try a pixel effect with the
+game's fixed-function vertex processing.
+
+### `state:shader_constants(stage, first, values)` → HRESULT
+
+API 9. Temporarily writes one or more successive float4 registers to
+`"vertex"` or `"pixel"`, starting at register `first` (0 for `c0`).
+Pass a flat Lua array of four finite numbers per register. The script
+assigns register numbers in its HLSL. StateStack restores saved registers
+and shader bindings after the callback or the object's draw.
+Available registers depend on device caps. A request outside that range
+returns a negative HRESULT. An object callback's constants apply to the
+stage for which that callback also queues a shader. The last successful
+subscriber for each stage supplies both its binding and its constants.
+
+### `state:draw_primitive_up(primitive, count, vertices)`
+
+Draws a triangle list or strip from a `tw.dx.structs.vertices` array
+after `state:diffuse()`. `count` is the number of primitives. Returns a
+signed HRESULT and restores stream 0.
+
+Every StateStack is valid only for the owning callback. After that scope
+ends, methods with HRESULT results return a negative value.
+`state:max_anisotropy()` returns 0.
+
+### `tw.dx.constants`
+
+Numeric values for the Direct3D operations exposed in this release.
+
+### `tw.dx.constants.ZENABLE` / `tw.dx.constants.ZWRITEENABLE` / `tw.dx.constants.STENCILENABLE`
+### `tw.dx.constants.ALPHABLENDENABLE` / `tw.dx.constants.ALPHATESTENABLE` / `tw.dx.constants.FOGENABLE`
+### `tw.dx.constants.SCISSORTESTENABLE` / `tw.dx.constants.MULTISAMPLEANTIALIAS`
+
+Render state selectors. Use 0 and 1 for the corresponding off and on
+values. Multisample antialiasing needs a multisampled render target.
+
+### `tw.dx.constants.CULLMODE` / `tw.dx.constants.FILLMODE` / `tw.dx.constants.COLORWRITEENABLE`
+### `tw.dx.constants.CULL_NONE` / `tw.dx.constants.FILL_SOLID` / `tw.dx.constants.FILL_WIREFRAME` / `tw.dx.constants.COLORWRITE_RGBA`
+
+Render state selectors and their matching values for drawing without
+culling, filling solid or wireframe triangles, and writing all RGBA channels.
+The wireframe constant was added in API 7.
+
+### `tw.dx.constants.MAGFILTER` / `tw.dx.constants.MINFILTER` / `tw.dx.constants.MIPFILTER` / `tw.dx.constants.MAXANISOTROPY`
+### `tw.dx.constants.FILTER_POINT` / `tw.dx.constants.FILTER_LINEAR` / `tw.dx.constants.FILTER_ANISOTROPIC`
+
+Sampler selectors and values. The supported filter modes and maximum
+anisotropy depend on the device. The point filter constant was added in API 7.
+`MIPFILTER` was added in API 8. Linear MIN and MAG with point MIP give
+bilinear filtering with nearest mip selection, and linear MIP blends the
+two nearest mip levels for trilinear filtering on textures with mipmaps.
+
+### `tw.dx.constants.TRIANGLELIST` / `tw.dx.constants.TRIANGLESTRIP`
+
+Primitive types for `state:draw_primitive_up`.
+
+### `tw.dx.constants.TRANSFORM_WORLD` / `tw.dx.constants.TRANSFORM_VIEW` / `tw.dx.constants.TRANSFORM_PROJECTION`
+
+API 9. Selects a transform for `GetTransform`. Use these values when
+copying fixed-function transforms into vertex shader registers.
+
 ## Output and diagnostics
 
 ### `tw.notify(message)`
@@ -793,7 +1011,12 @@ not resolve".
 
 ### `tw.api_version` → number
 
-The version of this API: `4` today (API 4 added [`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed) and [`tw.hud.gradient_polyline`](#twhudgradient_polylinexs-ys-colours-thickness-closed), API 3 [menu tabs](#menu-tabs) and [storage](#storage)), raised whenever a name is added (names are never taken away). A
+The current version is `9`. API 9 adds HLSL jobs and shader bindings. API 8 adds mip filtering,
+anisotropy limits and ImportObject draw channels. API 7 adds individual object draw callbacks.
+API 6 adds [`tw.dx`](#twdx). API 5 adds approval for scripts
+that declare `@requires direct3d`. API 4 added [`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed)
+and [`tw.hud.gradient_polyline`](#twhudgradient_polylinexs-ys-colours-thickness-closed).
+API 3 added [menu tabs](#menu-tabs) and [storage](#storage). A
 script can use it to adapt to an older Tweaker. A script built with `twllink` also records the version
 it was written against in its header (`-- @api`), and a Tweaker older than that refuses to run it
 rather than let it fail on a missing name — see
@@ -811,6 +1034,7 @@ Read from the first comment block **without running the file**. All optional.
 -- @version     Any string
 -- @description One line, shown in the Scripts tab
 -- @api         The tw.api_version the script needs (written by twllink)
+-- @requires    direct3d (only for projects requesting Direct3D approval)
 ```
 
 Scanning stops at the first line that is neither blank nor a comment. A script whose `@api` is higher

@@ -30,6 +30,21 @@ namespace theme = tw::ui::theme;
 using tw::ui::widgets::button;
 using tw::ui::widgets::toggle;
 
+struct approval_prompt {
+    int id;
+    std::string file;
+    std::string hash;
+};
+
+constexpr float k_grip_w = 14.f;
+constexpr float k_row_pad = 10.f;
+constexpr float k_toggle_w = 40.f;
+constexpr float k_button_w = 72.f;
+constexpr float k_control_h = 22.f;
+constexpr float k_gap = 4.f;
+constexpr float k_approval_wrap_width = 420.f;
+constexpr float k_min_draw_timing_ms = 0.0005f;
+
 int g_tab_handle = -1;
 
 // One set of controls per script row, indexed by row. Kept alive across frames because each widget
@@ -49,20 +64,16 @@ std::vector<char> g_expanded;
 // and the rows already there keep their widgets, mid-animation or not.
 std::size_t g_built_for = 0;
 
-button g_rescan_button { "lua_scripts_rescan", ImVec2 { 72.f, 22.f } }; // k_button_w x k_control_h
+button g_rescan_button { "lua_scripts_rescan", ImVec2 { k_button_w, k_control_h } };
+
+std::optional<approval_prompt> g_approval_prompt;
+bool g_open_approval_prompt = false;
 
 // The row being dragged to a new place in the run order, by script id; -1 when nothing is. A drag
 // only lives while the tab is drawn every frame: g_drag_frame is the last frame it was, and a drag the
 // tab was not there to see the end of (the menu closed under it) is dropped, not applied.
 int g_drag_id = -1;
 int g_drag_frame = -1;
-
-constexpr float k_grip_w = 14.f;
-constexpr float k_row_pad = 10.f;
-constexpr float k_toggle_w = 40.f;
-constexpr float k_button_w = 72.f;
-constexpr float k_control_h = 22.f;
-constexpr float k_gap = 4.f;
 
 // What a row calls a script's state. Derived every frame from the things that actually decide it -
 // see script_state in lua_script.hxx for why it is never stored.
@@ -218,17 +229,29 @@ void draw_row(tw::lua::script& script, std::size_t index, float width)
         note = "Suspended: " + script.health.reason;
         note_colour = theme::text_warning;
     }
+    else if(script.disable_unsaved) {
+        note = tw::lua::k_disable_unsaved_message;
+        note_colour = theme::text_warning;
+    }
+    else if(!script.admission_message.empty()) {
+        note = script.admission_message;
+        note_colour = theme::text_warning;
+    }
     else {
         note = script.description;
     }
     const bool has_note = !note.empty();
+    const float on_draw_ms = script.health.average_ms[static_cast<std::size_t>(tw::lua::callback::dx_draw)];
+    const bool show_draw_timing = state == tw::lua::script_state::running && on_draw_ms >= k_min_draw_timing_ms;
 
     // The chip line is a pill's height, which is taller than a line of text by its padding.
     const float chip_h = paint::pill_height();
     const float chip_extra = chip_h - line;
 
     const float diag_h = expanded ? static_cast<float>(entries.size()) * (line + 2.f) + k_gap : 0.f;
-    const float height = k_row_pad * 2.f + line * (has_note ? 3.f : 2.f) + k_gap * (has_note ? 2.f : 1.f) + chip_extra + diag_h;
+    const float draw_timing_h = show_draw_timing ? chip_h + k_gap : 0.f;
+    const float text_h = line * (has_note ? 3.f : 2.f) + k_gap * (has_note ? 2.f : 1.f);
+    const float height = k_row_pad * 2.f + text_h + chip_extra + diag_h + draw_timing_h;
 
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const ImVec2 p_min = origin;
@@ -348,6 +371,10 @@ void draw_row(tw::lua::script& script, std::size_t index, float width)
     }
     chip_x += state_w + 6.f;
 
+    if(script.dangerous()) {
+        chip_x += draw_chip(draw, ImVec2 { chip_x, y }, "Dangerous Script", theme::text_warning) + 6.f;
+    }
+
     if(state == tw::lua::script_state::running && script.health.total_ms >= tw::lua::sched::soft_budget_ms()) {
         const std::string cost = std::format("{:.1f} ms", script.health.total_ms);
         const ImVec2 chip_at { chip_x, y };
@@ -397,8 +424,18 @@ void draw_row(tw::lua::script& script, std::size_t index, float width)
         draw->AddText(at, paint::to_u32(link_hovered ? theme::text_primary : theme::accent_primary), label.c_str());
     }
 
+    y += chip_h + k_gap;
+    if(show_draw_timing) {
+        const std::string timing = std::format("on_draw {:.3f} ms", on_draw_ms);
+        const ImVec2 at { x, y };
+        const float timing_w = draw_chip(draw, at, timing.c_str(), theme::text_secondary);
+        if(tw::ui::kit::hovering(ImRect { at, ImVec2 { x + timing_w, y + chip_h } })) {
+            ImGui::SetTooltip("Time spent in on_draw callbacks, averaged per engine frame.");
+        }
+        y += draw_timing_h;
+    }
+
     if(expanded) {
-        y += chip_h + k_gap;
         draw_diagnostics(entries, ImVec2 { x, y }, full_w);
     }
 
@@ -421,7 +458,12 @@ void draw_row(tw::lua::script& script, std::size_t index, float width)
         // The toggle reports what the user asked for; the registry reports what actually happened,
         // and those differ when a script fails to load. set_checked() above re-syncs on the next
         // frame, so a failed enable visibly springs back rather than lying.
-        (void)tw::lua::registry::set_enabled(script.id, g_toggles[index].checked());
+        const bool enable = g_toggles[index].checked();
+        const bool enabled = tw::lua::registry::set_enabled(script.id, enable);
+        if(enable && !enabled && !script.approval_candidate.empty() && !script.failed) {
+            g_approval_prompt = approval_prompt { script.id, script.file, script.approval_candidate };
+            g_open_approval_prompt = true;
+        }
     }
 
     if(script.enabled) {
@@ -549,6 +591,47 @@ void drop_target(std::span<const ImVec2> spans, float left, float width)
     g_drag_id = -1;
 }
 
+void draw_approval()
+{
+    constexpr auto title = "Enable Direct3D script?";
+    if(std::exchange(g_open_approval_prompt, false)) {
+        ImGui::OpenPopup(title);
+    }
+    if(!g_approval_prompt) {
+        return;
+    }
+
+    bool open = true;
+    if(ImGui::BeginPopupModal(title, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const auto& prompt = *g_approval_prompt;
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + k_approval_wrap_width);
+        ImGui::TextUnformatted(prompt.file.c_str());
+        ImGui::Spacing();
+        ImGui::TextUnformatted("This script requests direct access to the Direct3D 9 device. "
+                               "A script error can disrupt rendering or crash the game.");
+        ImGui::Spacing();
+        ImGui::TextWrapped("SHA-256 %s", prompt.hash.c_str());
+        ImGui::PopTextWrapPos();
+
+        if(ImGui::Button("Cancel")) {
+            ImGui::CloseCurrentPopup();
+            open = false;
+        }
+        ImGui::SameLine();
+        if(ImGui::Button("Enable")) {
+            if(const auto* script = tw::lua::registry::find(prompt.id); script != nullptr && script->file == prompt.file) {
+                (void)tw::lua::registry::set_enabled(prompt.id, true, prompt.hash);
+            }
+            ImGui::CloseCurrentPopup();
+            open = false;
+        }
+        ImGui::EndPopup();
+    }
+    if(!open || !ImGui::IsPopupOpen(title)) {
+        g_approval_prompt.reset();
+    }
+}
+
 void draw_tab()
 {
     if(!tw::lua::host::is_running()) {
@@ -630,6 +713,7 @@ void draw_tab()
         }
     }
     ImGui::PopStyleVar();
+    draw_approval();
 
     if(g_drag_id >= 0 && !spans.empty()) {
         drop_target(spans, left, width);

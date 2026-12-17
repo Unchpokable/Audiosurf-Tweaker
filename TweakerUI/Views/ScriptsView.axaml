@@ -56,6 +56,10 @@
                                                 <StackPanel Grid.Column="1" Classes="SMText" Margin="0,0,12,0">
                                                     <StackPanel Orientation="Horizontal">
                                                         <TextBlock Classes="SMTitle" Text="{Binding Title}"/>
+                                                        <Border Classes="SMBadge Dangerous" IsVisible="{Binding RequiresDirect3D}"
+                                                                ToolTip.Tip="Direct3D access can disrupt rendering or crash the game.">
+                                                            <TextBlock Text="Dangerous Script"/>
+                                                        </Border>
                                                         <Border Classes="SMBadge Bundled" IsVisible="{Binding IsBundled}"
                                                                 ToolTip.Tip="Comes with Tweaker, unchanged. Plugin updates keep it current.">
                                                             <TextBlock Text="Bundled"/>

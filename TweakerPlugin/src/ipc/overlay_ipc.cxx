@@ -2,6 +2,7 @@
 
 #include "ipc/overlay_ipc.hxx"
 
+#include "framework/wire_text.hxx"
 #include "framework/wndproc_hub.hxx"
 
 #include "lua/lua_remote.hxx"
@@ -15,14 +16,18 @@
 
 #include "ui/overlay_state.hxx"
 #include "ui/pending_actions.hxx"
-#include "ui/wire_text.hxx"
-
 #include "ui/qp/qp_pending.hxx"
 #include "ui/qp/qp_state.hxx"
 #include "ui/qp/qp_wire.hxx"
 
 namespace
 {
+enum class drop_reason : std::uint8_t {
+    host_disconnect,
+    watchdog,
+    send_failed,
+};
+
 constexpr std::string_view k_tw_ovl_prefix = "TW_OVL ";
 
 // Sized for the largest *fixed-arity* argument list - TWEAK_SET <name> <bool> <source>. SKIN_LIST is
@@ -36,6 +41,7 @@ constexpr std::size_t k_max_fixed_op_tokens = 3;
 // 2: the SCRIPT_* ops (Docs/Internal/overlay-scripts.md).
 // 3: SCRIPT_ORDER, the run order of scripts (Docs/Internal/script-coexistence.md §3).
 // 4: SKY_* selection, catalog and loading state.
+// SCRIPT_APPROVE and the optional SCRIPT_STATE fields extend version 4 without changing its existing tokens.
 constexpr int k_protocol_version = 4;
 
 // Whether Audiosurf Tweaker is connected, and the bridge window it talks through
@@ -48,12 +54,6 @@ constexpr int k_protocol_version = 4;
 std::atomic<HWND> g_bridge_hwnd { nullptr };
 std::atomic<bool> g_host_present { false };
 std::mutex g_link_mutex;
-
-enum class drop_reason : std::uint8_t {
-    host_disconnect,
-    watchdog,
-    send_failed,
-};
 
 std::string_view reason_text(drop_reason reason) noexcept
 {
@@ -135,7 +135,7 @@ void run_watchdog(std::stop_token stop) noexcept
     }
 }
 
-using tw::ui::wire::percent_decode;
+using tw::framework::wire::percent_decode;
 
 // Splits off the first whitespace-delimited token (the OP) and returns the remainder unparsed, so
 // each op handler below can decide for itself whether to further split via the bounded

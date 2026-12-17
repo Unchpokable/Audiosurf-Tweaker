@@ -5,12 +5,17 @@ using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Headless;
+using Avalonia.Interactivity;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
+using TweakerCore.Scripting;
 using TweakerUI.Core;
 using TweakerUI.Models;
 using TweakerUI.ViewModels;
+using TweakerUI.Views.Dialogs;
 using Application = Avalonia.Application;
 
 // The Scripts tab (script-manager.md §5) with its REAL view model over a fake game folder: every kind
@@ -22,6 +27,7 @@ using Application = Avalonia.Application;
 // TweakerUI.exe), created for the run and removed after it.
 static class ScriptsTab
 {
+    const string QuickProbe = "-- @api 6\n-- @requires direct3d\nlocal x = 1\n";
     static readonly Type Settings = typeof(ScriptsViewModel).Assembly.GetType("TweakerUI.Core.SettingsProvider");
 
     static void SetTexturesPath(string path) =>
@@ -69,6 +75,7 @@ static class ScriptsTab
             failures += CheckToggle(engine);
             failures += CheckOrder(engine);
             failures += CheckLive(outDir, engine);
+            failures += CheckApproval(outDir, engine);
         }
         finally
         {
@@ -279,6 +286,9 @@ static class ScriptsTab
             ScriptsOverlayBridge.Receive(line);
 
         var vm = Load();
+        // The fake transport controls the session in this test. Letting the real process poll run
+        // would clear the simulated game state while the timeout assertions pump the dispatcher.
+        vm.SetActive(false);
         vm.GameRunning = true;
         ScriptsOverlayBridge.Receive("SCRIPT_STATE my_hud.lua true running"); // a change, so the tab re-lays everything with the game up
         Pump();
@@ -293,6 +303,7 @@ static class ScriptsTab
         Check(Row("lost_map.lua").LiveSuspended && Row("lost_map.lua").LiveText.StartsWith("Suspended: 5 errors in 12 frames"),
             "a suspended script shows why: " + Row("lost_map.lua").LiveText);
         Check(Row("quick_probe.lua").LiveText.Contains("has not picked this file up"), "a file the game has not seen says so: " + Row("quick_probe.lua").LiveText);
+        Check(Row("quick_probe.lua").RequiresDirect3D, "approved Direct3D scripts keep the risk badge");
         Check(!Row("my_hud.lua").HasLiveText, "a running script needs no caption");
         Check(Row("my_hud.lua").CanToggle && !Row("song_meter.lua").CanToggle, "switches move with the game up - except for a script that is not installed");
         string Rows() => string.Join(" ", vm.Scripts.Select(r => r.FileName));
@@ -326,6 +337,16 @@ static class ScriptsTab
         Pump();
         Check(!Row("old_thing.lua").Enabled && Row("old_thing.lua").LiveFailed && Row("old_thing.lua").LiveText == "Failed: old_thing.lua:2: boom",
             "a failed enable springs back with its error: " + Row("old_thing.lua").LiveText);
+
+        var probeHash = Hash(QuickProbe);
+        ScriptsOverlayBridge.Receive($"SCRIPT_STATE quick_probe.lua false failed retry 1 {probeHash}");
+        Pump();
+        Row("quick_probe.lua").Enabled = true;
+        Pump();
+        Check(sent.LastOrDefault() == "SCRIPT_SET quick_probe.lua true" && Row("quick_probe.lua").IsPending,
+            "retry uses existing approval and lets the plugin revalidate the file");
+        ScriptsOverlayBridge.Receive($"SCRIPT_STATE quick_probe.lua true running - 1 {probeHash}");
+        Pump();
 
         // No answer at all: back to the last known position after the timeout, and the user is told.
         ScriptsOverlayBridge.ConfirmTimeout = TimeSpan.FromMilliseconds(200);
@@ -404,6 +425,113 @@ static class ScriptsTab
         return failures;
     }
 
+    static int CheckApproval(string outDir, string engine)
+    {
+        const string file = "quick_probe.lua";
+        const string initialState = "SCRIPT_STATE quick_probe.lua false off - 1 ";
+        var source = Path.Combine(engine, "TweakerStuff", "Scripts", file);
+        var hash = Hash(QuickProbe);
+        var failures = 0;
+        var lifetime = (IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!;
+        var previousOwner = lifetime.MainWindow;
+        var owner = new Window { Width = 738, Height = 670 };
+        var connected = false;
+        var sent = new System.Collections.Generic.List<string>();
+        ScriptsOverlayBridge.UseTransport(line => { sent.Add(line); return true; }, () => connected);
+        var vm = Load();
+        vm.SetActive(false);
+        var row = vm.Scripts.Single(item => item.FileName == file);
+
+        void Check(bool success, string message)
+        {
+            if (!success)
+            {
+                Console.WriteLine("FAIL " + message);
+                failures++;
+            }
+        }
+
+        void ShowApproval(string expectedHash, Action beforeAccept = null, bool screenshot = false)
+        {
+            row.Enabled = true;
+            Dispatcher.UIThread.RunJobs();
+            var dialog = owner.OwnedWindows.OfType<TweakerDialogWindow>().SingleOrDefault();
+            Check(dialog != null && dialog.Message.Contains(expectedHash, StringComparison.Ordinal),
+                "approval displays the exact candidate SHA-256");
+            if (dialog == null)
+                return;
+            if (screenshot)
+            {
+                using var frame = dialog.CaptureRenderedFrame();
+                frame?.Save(Path.Combine(outDir, "Light-scripts-direct3d-approval.png"));
+                Check(frame != null, "approval dialog rendered for capture");
+            }
+            Check(vm.Scripts.All(item => !item.CanToggle), "script switches are disabled while approval is pending");
+            beforeAccept?.Invoke();
+            dialog.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "Enable"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            Check(row.CanToggle, "script switches become available after approval closes");
+        }
+
+        try
+        {
+            lifetime.MainWindow = owner;
+            owner.Content = new TweakerUI.Views.ScriptsView { DataContext = vm };
+            owner.Show();
+
+            if (!vm.GameRunning)
+            {
+                row.Enabled = false;
+                Dispatcher.UIThread.RunJobs();
+                ShowApproval(hash, () => File.AppendAllText(source, "-- edited while confirming\n"), screenshot: true);
+                var config = ScriptsConfig.Load(engine);
+                Check(!config.IsEnabled(file) && config.Approval(file) == null,
+                    "offline confirmation refuses a file changed while the dialog is open");
+                File.WriteAllText(source, QuickProbe);
+                ShowApproval(hash);
+                config = ScriptsConfig.Load(engine);
+                Check(config.IsEnabled(file) && config.Approval(file) == hash,
+                    "offline confirmation saves approval for the unchanged file");
+                config.SetEnabled(file, false);
+                config.Save();
+            }
+
+            connected = true;
+            ScriptsOverlayBridge.RefreshLink();
+            ScriptsOverlayBridge.Receive(initialState + hash);
+            ShowApproval(hash, () => ScriptsOverlayBridge.Receive(initialState + Hash(QuickProbe + "-- edit")));
+            Check(!sent.Exists(line => line.StartsWith("SCRIPT_APPROVE", StringComparison.Ordinal)),
+                "live confirmation refuses a candidate changed while the dialog is open");
+
+            ScriptsOverlayBridge.Receive(initialState + hash);
+            ShowApproval(hash, () =>
+            {
+                connected = false;
+                ScriptsOverlayBridge.RefreshLink();
+                connected = true;
+                ScriptsOverlayBridge.RefreshLink();
+                ScriptsOverlayBridge.Receive(initialState + hash);
+            });
+            Check(!sent.Exists(line => line.StartsWith("SCRIPT_APPROVE", StringComparison.Ordinal)),
+                "live confirmation cannot cross a reconnect even with the same hash");
+
+            ShowApproval(hash);
+            Check(sent.Count(line => line == $"SCRIPT_APPROVE {file} {hash}") == 1 && row.IsPending,
+                "live confirmation sends the candidate and waits for plugin state");
+            ScriptsOverlayBridge.Receive($"SCRIPT_STATE {file} true running - 1 {hash}");
+            Check(row.Enabled && !row.IsPending, "the plugin response settles the approved toggle");
+        }
+        finally
+        {
+            owner.Close();
+            lifetime.MainWindow = previousOwner;
+            ScriptsOverlayBridge.UseTransport(_ => false, () => false);
+            vm.Dispose();
+        }
+        return failures;
+    }
+
     static void ShootLive(string outDir, string name, ScriptsViewModel vm)
     {
         var w = new Window { Width = 738, Height = 1000, Content = new TweakerUI.Views.ScriptsView { DataContext = vm } };
@@ -450,16 +578,16 @@ static class ScriptsTab
             + $" \"TweakerStuff/Scripts/song_meter.lua\": {{ \"sha256\": \"{Hash(meter)}\" }} }} }}");
 
         // The user's own: one built from a project (with its map), one built but without the map, one by hand
-        // with no header at all, one switched off.
+        // with Direct3D approval, one switched off.
         File.WriteAllText(Path.Combine(scripts, "my_hud.lua"), "-- @name My HUD\n-- @author you\n-- @version 0.1.0\n-- @api 1\n-- @bundle twllink 1.1, 3 modules\nlocal x = 1\n");
         File.WriteAllText(Path.Combine(scripts, "my_hud.lua.map"), "# twllink 1\n");
         File.WriteAllText(Path.Combine(scripts, "lost_map.lua"), "-- @name Lost Map\n-- @bundle twllink 1.1, 2 modules\nlocal x = 1\n");
-        File.WriteAllText(Path.Combine(scripts, "quick_probe.lua"), "local x = 1\n");
+        File.WriteAllText(Path.Combine(scripts, "quick_probe.lua"), QuickProbe);
         File.WriteAllText(Path.Combine(scripts, "old_thing.lua"), "-- @name Old Thing\n-- @description Switched off in the overlay.\nlocal x = 1\n");
 
         Directory.CreateDirectory(Path.Combine(engine, "TweakerStuff", "Config"));
         File.WriteAllText(Path.Combine(engine, "TweakerStuff", "Config", "scripts.cfg"),
-            "# Scripts the overlay should not run.\nscript.old_thing.lua=0\n\nengine.settle_ms=900\n");
+            $"# Scripts the overlay should not run.\nscript.old_thing.lua=0\napproval.quick_probe.lua={Hash(QuickProbe)}\n\nengine.settle_ms=900\n");
     }
 
     static string Hash(string text) => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();

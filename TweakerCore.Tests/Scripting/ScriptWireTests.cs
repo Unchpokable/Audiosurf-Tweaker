@@ -43,6 +43,17 @@ namespace TweakerCore.Tests.Scripting
         }
 
         [Test]
+        public void Direct3DApprovalCarriesTheAdvertisedHashOnItsOwnCommand()
+        {
+            var hash = new string('a', 64);
+            Assert.That(ScriptWire.TryParseState($"SCRIPT_STATE my%20script.lua false off Requires%20approval 1 {hash}", out var state), Is.True);
+            Assert.That(state.Requirements, Is.EqualTo(ScriptRequirements.Direct3D));
+            Assert.That(state.ApprovalCandidate, Is.EqualTo(hash));
+            Assert.That(state.Message, Is.EqualTo("Requires approval"));
+            Assert.That(ScriptWire.Approve(state.FileName, hash), Is.EqualTo($"SCRIPT_APPROVE my%20script.lua {hash}"));
+        }
+
+        [Test]
         public void MessagesAreDecoded()
         {
             Assert.That(ScriptWire.TryParseState("SCRIPT_STATE b.lua true failed b.lua%3A2%3A%20boom", out var failed), Is.True);

@@ -69,9 +69,9 @@ public:
     // Each of these reads the current value, records it, and writes the new one - skipping the write
     // entirely when the two already agree. Call them instead of the device method of the same name;
     // a direct device->Set* inside a scope is a state that will not be put back.
-    void render_state(D3DRENDERSTATETYPE state, DWORD value) noexcept;
+    HRESULT render_state(D3DRENDERSTATETYPE state, DWORD value) noexcept;
     void stage_state(DWORD stage, D3DTEXTURESTAGESTATETYPE state, DWORD value) noexcept;
-    void sampler_state(DWORD sampler, D3DSAMPLERSTATETYPE state, DWORD value) noexcept;
+    HRESULT sampler_state(DWORD sampler, D3DSAMPLERSTATETYPE state, DWORD value) noexcept;
     void texture(DWORD stage, IDirect3DBaseTexture9* texture) noexcept;
     void transform(D3DTRANSFORMSTATETYPE which, const D3DMATRIX& matrix) noexcept;
     void vertex_shader(IDirect3DVertexShader9* shader) noexcept;
@@ -106,9 +106,8 @@ public:
     // - the destructor calls it, and calling it early simply leaves the destructor nothing to do.
     void restore() noexcept;
 
-    // False when something could not be saved and was therefore not set: a Get that failed, or more
-    // state than the scope holds. The device is still consistent - that is the point of the ordering
-    // - but the pass drew with state it did not ask for, so a caller that can skip its draw should.
+    // False when a snapshot could not be saved or a checked Direct3D write failed.
+    // A caller preparing a pass can skip its draw if the requested state was not installed.
     [[nodiscard]] bool complete() const noexcept
     {
         return m_complete;

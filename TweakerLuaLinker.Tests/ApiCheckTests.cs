@@ -53,6 +53,28 @@ namespace TweakerLuaLinker.Tests
             Assert.That(api.Globals.ContainsKey("io"), Is.False, "what the sandbox removes is not a global");
         }
 
+        [TestCase("local dx = tw.dx")]
+        [TestCase("local dx = tw['dx']")]
+        public void Direct3DUseRequiresTheCapabilityAndTheBindingsApi(string main)
+        {
+            using var project = new TestProject().Main(main).Field("api", "6");
+            Single(project.Link(), DiagnosticCodes.ApiCapability);
+            project.Field("requires", "[\"direct3d\"]").Field("api", "5");
+            Single(project.Link(), DiagnosticCodes.ApiCapability);
+            Succeeded(project.Field("api", "6").Link());
+        }
+
+        [Test]
+        public void ObjectDrawUsesApiSeven()
+        {
+            using var project = new TestProject()
+                .Main("tw.dx.object3d_ch('RenderCommon', 3573):on_draw(function(device, state) end)")
+                .Field("api", "6")
+                .Field("requires", "[\"direct3d\"]");
+            Single(project.Link(), DiagnosticCodes.NewerThanTarget);
+            Succeeded(project.Field("api", "7").Link());
+        }
+
         [TestCase("local f = io.open('x')", "'io'")]
         [TestCase("os.execute('dir')", "'os.execute'")]
         [TestCase("local d = debug", "'debug'")]

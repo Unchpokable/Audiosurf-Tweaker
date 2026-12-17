@@ -43,17 +43,19 @@
 namespace tw::plugin::bg_work
 {
 // Shared between the caller and the job. Cheap to copy; the job takes it by value.
-class stop_flag
-{
+class stop_flag {
 public:
-    stop_flag()
-        : m_stopped { std::make_shared<std::atomic<bool>>(false) }
+    stop_flag() = default;
+
+    explicit stop_flag(std::shared_ptr<std::atomic<bool>> stopped) noexcept : m_stopped { std::move(stopped) }
     {
     }
 
     void request_stop() const noexcept
     {
-        m_stopped->store(true, std::memory_order_release);
+        if(m_stopped != nullptr) {
+            m_stopped->store(true, std::memory_order_release);
+        }
     }
 
     // For the job to poll. False when the handle is empty, so a default-constructed flag reads as
@@ -174,26 +176,33 @@ template<typename T, typename TWork>
 [[nodiscard]] task<T> run(TWork work)
 {
     task<T> handle;
+    handle.m_stop = stop_flag { std::make_shared<std::atomic<bool>>(false) };
 
     detail::note_started();
 
-    handle.m_future = std::async(std::launch::async, [work = std::move(work), stop = handle.m_stop]() mutable -> T {
-        struct scope {
-            ~scope()
-            {
-                detail::note_finished();
-            }
-        } counted;
+    try {
+        handle.m_future = std::async(std::launch::async, [work = std::move(work), stop = handle.m_stop]() mutable -> T {
+            struct scope {
+                ~scope()
+                {
+                    detail::note_finished();
+                }
+            } counted;
 
-        // Nothing has looked at the result yet and the caller is already gone: this is the superseded
-        // rebake, and it costs a branch instead of a core.
-        if constexpr(std::is_invocable_v<TWork, const stop_flag&>) {
-            return work(stop);
-        }
-        else {
-            return work();
-        }
-    });
+            // Nothing has looked at the result yet and the caller is already gone: this is the superseded
+            // rebake, and it costs a branch instead of a core.
+            if constexpr(std::is_invocable_v<TWork, const stop_flag&>) {
+                return work(stop);
+            }
+            else {
+                return work();
+            }
+        });
+    }
+    catch(...) {
+        detail::note_finished();
+        throw;
+    }
 
     return handle;
 }

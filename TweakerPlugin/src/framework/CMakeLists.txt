@@ -1,8 +1,13 @@
+add_library(tweaker_wire_text STATIC wire_text.cxx)
+target_include_directories(tweaker_wire_text PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(TweakerPlugin PRIVATE tweaker_wire_text)
+
 target_sources(TweakerPlugin PRIVATE
     channel_shim.cxx
     d3d9_hooks.cxx
     d3d9_state.cxx
     detour_transaction.cxx
+    hlsl.cxx
     dinput8_hooks.cxx
     imgui_backend.cxx
     loader_watch.cxx

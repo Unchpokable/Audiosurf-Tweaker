@@ -1,22 +1,60 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace TweakerCore.Scripting
 {
+    /// <summary>Capabilities recognized in a script header. Values are also sent by the plugin over IPC.</summary>
+    [Flags]
+    public enum ScriptRequirements : uint
+    {
+        None = 0,
+        Direct3D = 1u << 0
+    }
+
+    /// <summary>A parsed header and the lowercase SHA-256 of the same file bytes. An unreadable file has no hash.</summary>
+    public sealed record ScriptSnapshot(ScriptHeader Header, string Hash)
+    {
+        /// <summary>The first plugin API that checks Direct3D approval before loading a script.</summary>
+        public const int Direct3DAdmissionApi = 5;
+
+        internal const string ApprovalRequired = "Direct3D 9 access requires approval for this version of the script.";
+        internal const string ApprovalChanged = "The approved script changed. It was switched off.";
+
+        /// <summary>An offline admission error, or null when the snapshot can proceed to approval.</summary>
+        public string Problem
+        {
+            get
+            {
+                if (Hash == null)
+                    return "Cannot read the script file.";
+                if (Header.RequirementError != null)
+                    return Header.RequirementError;
+                if (Header.Dangerous && Header.Api < Direct3DAdmissionApi)
+                    return $"@requires {ScriptHeader.Direct3DCapability} needs @api {Direct3DAdmissionApi} or higher.";
+                return null;
+            }
+        }
+
+        /// <summary>Whether the value is a 64-digit lowercase hexadecimal SHA-256.</summary>
+        public static bool IsSha256(string hash) =>
+            hash?.Length == 64 && hash.AsSpan().IndexOfAnyExcept("0123456789abcdef") < 0;
+    }
+
     /// <summary>
     /// The <c>-- @key value</c> lines at the top of a script, read without running it - a port of the plugin's
     /// <c>read_header</c> (TweakerPlugin/src/lua/lua_script.cxx), and deliberately a faithful one: the Scripts
     /// tab of TweakerUI and the Scripts tab of the overlay must call a script by the same name.
     ///
     /// The quirks that come with that are the plugin's, kept on purpose: scanning stops at the first line that is
-    /// neither blank nor a comment; a key with no value is skipped; a repeated key takes the last value; an
-    /// <c>@api</c> line that is not a whole positive number is ignored; a UTF-8 byte order mark is not skipped, so a file that starts with one has no header
-    /// (the plugin reads bytes, and its first line then does not start with "--").
+    /// neither blank nor a comment. A UTF-8 BOM is skipped for parsing and included in the hash.
     /// </summary>
     public sealed class ScriptHeader
     {
+        internal const string Direct3DCapability = "direct3d";
+
         /// <summary><c>@name</c>, or the file name without .lua when the header does not say.</summary>
         public string Name { get; private set; }
 
@@ -26,6 +64,13 @@ namespace TweakerCore.Scripting
 
         /// <summary><c>@api</c>: the scripting API the script needs; 0 when it does not say.</summary>
         public int Api { get; private set; }
+
+        /// <summary>Recognized capabilities requested by the header.</summary>
+        public ScriptRequirements Requirements { get; private set; }
+        /// <summary>Whether running the script requires user approval.</summary>
+        public bool Dangerous => Requirements != ScriptRequirements.None;
+        /// <summary>The first malformed or unknown capability, or null if every requirement was recognized.</summary>
+        public string RequirementError { get; private set; }
 
         /// <summary>
         /// <c>@bundle</c>, which twllink writes into every script it builds ("twllink 1.1, 17 modules"); empty
@@ -40,36 +85,30 @@ namespace TweakerCore.Scripting
         /// Reads the header of the script at <paramref name="path"/>. An unreadable file gives a header with only
         /// the name, which is what the plugin shows for it too.
         /// </summary>
-        public static ScriptHeader Read(string path)
+        public static ScriptHeader Read(string path) => ReadSnapshot(path).Header;
+
+        /// <summary>Reads the header and hashes the same bytes, including any UTF-8 BOM.</summary>
+        public static ScriptSnapshot ReadSnapshot(string path)
         {
             var header = new ScriptHeader { Name = Path.GetFileNameWithoutExtension(path) };
 
-            StreamReader reader;
+            byte[] bytes;
             try
             {
-                reader = new StreamReader(path, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false);
+                bytes = File.ReadAllBytes(path);
             }
             catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
             {
-                return header;
+                return new ScriptSnapshot(header, null);
             }
 
-            using (reader)
+            var start = bytes.AsSpan().StartsWith("\uFEFF"u8) ? 3 : 0;
+            using var reader = new StringReader(Encoding.UTF8.GetString(bytes.AsSpan(start)));
+            while (reader.ReadLine() is { } line && header.Take(line))
             {
-                try
-                {
-                    string line;
-                    while ((line = reader.ReadLine()) != null)
-                    {
-                        if (!header.Take(line))
-                            break;
-                    }
-                }
-                catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
-                {
-                }
             }
-            return header;
+
+            return new ScriptSnapshot(header, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
         }
 
         /// <summary>One line of the file; false once the header is over.</summary>
@@ -87,11 +126,17 @@ namespace TweakerCore.Scripting
             text = text.Slice(1);
 
             var space = text.IndexOfAny(' ', '\t');
-            if (space < 0)
+            var key = space < 0 ? text : text.Slice(0, space);
+            var value = space < 0 ? ReadOnlySpan<char>.Empty : text.Slice(space + 1).Trim(" \t");
+            if (key.SequenceEqual("requires"))
+            {
+                if (value.SequenceEqual(Direct3DCapability))
+                    Requirements |= ScriptRequirements.Direct3D;
+                else
+                    RequirementError ??= value.IsEmpty ? "@requires must name a capability" : $"Unknown script capability '{value.ToString()}'";
                 return true;
+            }
 
-            var key = text.Slice(0, space);
-            var value = text.Slice(space + 1).TrimStart(" \t");
             if (value.IsEmpty)
                 return true;
 

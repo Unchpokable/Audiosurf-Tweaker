@@ -29,6 +29,25 @@ namespace TweakerLuaLinker.Tests
         }
 
         [Test]
+        public void Direct3DIsEmittedOnceAndRequiresApi5()
+        {
+            using var project = new TestProject().Main(Hello).Field("requires", "[\"direct3d\", \"direct3d\"]");
+            Single(project.Link(), DiagnosticCodes.ManifestApi);
+
+            var result = project.Field("api", "5").Link();
+            Succeeded(result);
+            Assert.That(result.Manifest!.Requires, Is.EqualTo(new[] { "direct3d" }));
+            Assert.That(result.Bundle!.Split('\n').Count(line => line == "-- @requires    direct3d"), Is.EqualTo(1));
+        }
+
+        [Test]
+        public void UnknownScriptRequirementsFailTheBuild()
+        {
+            using var project = new TestProject().Main(Hello).Field("requires", "[\"unknown\"]");
+            Single(project.Link(), DiagnosticCodes.ManifestFieldType);
+        }
+
+        [Test]
         public void MissingManifestIsTW0001()
         {
             using var project = new TestProject().Main(Hello);

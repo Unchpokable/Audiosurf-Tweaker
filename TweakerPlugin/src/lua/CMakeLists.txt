@@ -3,8 +3,12 @@
 #
 # How the pieces fit together is in lua_host.hxx; why they are cut this way is §3.3 of
 # Docs/Internal/lua-engine-fix-roadmap.md.
+target_link_libraries(TweakerPlugin PRIVATE bcrypt)
+
 target_sources(TweakerPlugin PRIVATE
     lua_host.cxx
+    lua_d3d.cxx
+    lua_shader.cxx
     lua_hud_space.cxx
     lua_vm.cxx
     lua_prelude.cxx
@@ -51,4 +55,8 @@ add_custom_command(
 # command into that target's build - lua_prelude.cxx would compile before the header exists.
 add_custom_target(tweaker_prelude_text DEPENDS "${TWEAKER_PRELUDE_HEADER}")
 add_dependencies(TweakerPlugin tweaker_prelude_text)
+# The target dependency orders generation. The object also needs a rebuild when the header changes,
+# including when Ninja cannot recover the include dependency from MSVC's localized output.
+set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/lua_prelude.cxx" TARGET_DIRECTORY TweakerPlugin
+    APPEND PROPERTY OBJECT_DEPENDS "${TWEAKER_PRELUDE_HEADER}")
 target_include_directories(TweakerPlugin PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")

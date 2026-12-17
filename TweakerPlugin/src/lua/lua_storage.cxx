@@ -31,10 +31,27 @@ struct owner_data {
     std::vector<file_entry> files;
 };
 
+struct pending_read {
+    int owner;
+    std::string name;
+    std::weak_ptr<std::atomic_bool> invalidated;
+};
+
+struct job {
+    int owner;
+    std::filesystem::path dir;
+    std::string name;
+    std::string bytes;
+    bool remove;
+};
+
 std::filesystem::path g_root;
 
 // By script id; null for a script that has not used tw.storage since it was loaded.
 std::vector<std::unique_ptr<owner_data>> g_owners;
+
+// Only the script thread adds and invalidates reads. The worker only observes the flag.
+std::vector<pending_read> g_pending_reads;
 
 // g_owners and everything in it, between the scripts' thread and the writer. The scripts' thread holds it for
 // the length of one call; the writer for as long as it takes to copy out what is dirty.
@@ -56,6 +73,26 @@ std::vector<storage::json_node> g_tape;
 std::string g_pool;
 std::string g_text;
 
+void invalidate_reads(int owner, const std::string* name = nullptr) noexcept
+{
+    std::erase_if(g_pending_reads, [owner, name](const pending_read& read) {
+        auto invalidated = read.invalidated.lock();
+        if(!invalidated) {
+            return true;
+        }
+        if(read.owner == owner && (name == nullptr || _stricmp(name->c_str(), read.name.c_str()) == 0)) {
+            invalidated->store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    });
+}
+
+std::filesystem::path script_dir(const tw::lua::script& script)
+{
+    return g_root / script.path.stem();
+}
+
 file_entry* find_file(owner_data& data, std::string_view name) noexcept
 {
     for(file_entry& file : data.files) {
@@ -72,17 +109,23 @@ std::string system_message(DWORD code)
 }
 
 // The whole file, through the wide path. Refuses one larger than a script may have.
-bool read_file(const std::filesystem::path& path, std::string& out, std::string& error)
+bool read_file(const std::filesystem::path& path, std::string& out, std::string& error,
+    DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 {
     const HANDLE file = ::CreateFileW(path.c_str(),
         GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        sharing,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if(file == INVALID_HANDLE_VALUE) {
         error = std::format("cannot open it ({})", system_message(::GetLastError()));
+        return false;
+    }
+    const std::unique_ptr<void, decltype(&::CloseHandle)> handle { file, &::CloseHandle };
+    if(::GetFileType(file) != FILE_TYPE_DISK) {
+        error = "it is not a storage file on disk";
         return false;
     }
 
@@ -105,7 +148,6 @@ bool read_file(const std::filesystem::path& path, std::string& out, std::string&
         }
     }
 
-    ::CloseHandle(file);
     return ok;
 }
 
@@ -185,7 +227,7 @@ owner_data* touch(int owner, std::string& error)
     }
 
     slot = std::make_unique<owner_data>();
-    slot->dir = g_root / script->path.stem();
+    slot->dir = script_dir(*script);
 
     std::error_code ec;
     for(const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(slot->dir, ec)) {
@@ -216,14 +258,6 @@ owner_data* touch(int owner, std::string& error)
 
     return slot.get();
 }
-
-struct job {
-    int owner;
-    std::filesystem::path dir;
-    std::string name;
-    std::string bytes;
-    bool remove;
-};
 
 // One pass of writing: what is dirty is copied out under the lock, then written with the lock released, so a
 // script's next write never waits for the disk. `only` limits it to one script (-1: all). A failure is reported
@@ -452,6 +486,7 @@ void shutdown() noexcept
     g_any_failed.store(false, std::memory_order_relaxed);
 
     g_root.clear();
+    g_pending_reads.clear();
     g_tape.clear();
     g_pool.clear();
     g_text.clear();
@@ -492,6 +527,60 @@ bool read(int owner, std::string_view name, std::string_view& out, std::string& 
     }
     ::ReleaseSRWLockExclusive(&g_lock);
     return ok;
+}
+
+read_request snapshot_read(int owner, std::string_view name, std::string& error)
+{
+    const auto* entry = registry::find(owner);
+    if(entry == nullptr || g_root.empty() || !valid_name(name)) {
+        error = "invalid script storage name";
+        return {};
+    }
+
+    read_request request;
+    struct shared_lock {
+        shared_lock() noexcept { ::AcquireSRWLockShared(&g_lock); }
+        ~shared_lock() { ::ReleaseSRWLockShared(&g_lock); }
+    } lock;
+    auto* data = owner >= 0 && static_cast<std::size_t>(owner) < g_owners.size() ? g_owners[owner].get() : nullptr;
+    const auto* file = data != nullptr ? find_file(*data, name) : nullptr;
+    if(data != nullptr && (file == nullptr || !file->exists)) {
+        error = std::format("there is no {}", name);
+    }
+    else if(file != nullptr && file->loaded) {
+        request.bytes = file->bytes;
+    }
+    else {
+        const auto dir = data != nullptr ? data->dir : script_dir(*entry);
+        request.path = dir / std::filesystem::path { name };
+        request.invalidated = std::make_shared<std::atomic_bool>(false);
+        std::erase_if(g_pending_reads, [](const pending_read& read) { return read.invalidated.expired(); });
+        g_pending_reads.push_back({ owner, std::string { name }, request.invalidated });
+    }
+    return request;
+}
+
+bool read_snapshot(read_request& request, std::string& error)
+{
+    if(request.path.empty()) {
+        return true;
+    }
+
+    if(request.invalidated->load(std::memory_order_acquire)) {
+        error = "storage file changed before its contents were captured";
+        return false;
+    }
+    std::error_code file_error;
+    if(!std::filesystem::is_regular_file(request.path, file_error)) {
+        error = "there is no regular storage file with this name";
+        return false;
+    }
+    const bool read = read_file(request.path, request.bytes, error, FILE_SHARE_READ | FILE_SHARE_DELETE);
+    if(request.invalidated->load(std::memory_order_acquire)) {
+        error = "storage file changed before its contents were captured";
+        return false;
+    }
+    return read;
 }
 
 bool write(int owner, std::string_view name, std::string_view bytes, std::string& error) noexcept
@@ -540,6 +629,7 @@ bool write(int owner, std::string_view name, std::string_view bytes, std::string
             file->loaded = true;
             file->exists = true;
             file->dirty = true;
+            invalidate_reads(owner, &file->name);
         }
     }
 
@@ -579,6 +669,7 @@ bool remove(int owner, std::string_view name, std::string& error) noexcept
         file->loaded = true;
         file->exists = false;
         file->dirty = true;
+        invalidate_reads(owner, &file->name);
     }
     else if(data != nullptr) {
         error = std::format("there is no {}", name);
@@ -612,6 +703,7 @@ void drop_owner(int owner) noexcept
         return;
     }
 
+    invalidate_reads(owner);
     flush_pass(owner, true);
 
     ::AcquireSRWLockExclusive(&g_lock);

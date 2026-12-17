@@ -53,7 +53,7 @@ std::uint32_t g_last_change_frame = 0;
 std::uint64_t g_last_change_ms = 0;
 
 bool g_available = false;
-bool g_hooks_installed = false;
+std::atomic<bool> g_hooks_installed { false };
 
 // Set by the unload detour, acted on by the next tick(). See handle_unload().
 bool g_notify_pending = false;
@@ -325,7 +325,7 @@ bool available() noexcept
 
 bool install_hooks(framework::detour::suspend threads) noexcept
 {
-    if(g_hooks_installed) {
+    if(hooks_installed()) {
         return true;
     }
 
@@ -349,14 +349,14 @@ bool install_hooks(framework::detour::suspend threads) noexcept
         return false;
     }
 
-    g_hooks_installed = true;
+    g_hooks_installed.store(true, std::memory_order_release);
 
     return true;
 }
 
 bool hooks_installed() noexcept
 {
-    return g_hooks_installed;
+    return g_hooks_installed.load(std::memory_order_acquire);
 }
 
 void tick() noexcept

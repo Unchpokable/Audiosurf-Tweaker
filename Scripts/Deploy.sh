@@ -31,6 +31,10 @@
 #                   supported target - the live game IPC is Windows-only regardless, see roadmap)
 #   UpdateChannel - default Nightly
 #   UpdateBuild   - release tag, or omitted for a local bundle
+#
+# TWEAKER_DIST_DIR overrides the folder that receives the bundle (default: <repository>/distr) -
+# the counterpart of Deploy.ps1's -DistributionRoot. Scripts/DeployExternal.sh uses it to build
+# next to the repository instead of inside it; see that script and development.md for why.
 
 set -euo pipefail
 
@@ -41,7 +45,12 @@ UPDATE_BUILD="${4:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
-DIST_DIR="$REPO_ROOT/distr"
+DIST_DIR="${TWEAKER_DIST_DIR:-$REPO_ROOT/distr}"
+# Callers may hand over a Windows path (e.g. built with cygpath -w); the file tools below want a
+# Git Bash one.
+case "$DIST_DIR" in
+    [A-Za-z]:[\\/]*) DIST_DIR="$(cygpath -u "$DIST_DIR")" ;;
+esac
 TWEAKER_UI_PROJ="$REPO_ROOT/TweakerUI/TweakerUI.csproj"
 LEGACY_CONVERTER_PROJ="$REPO_ROOT/LegacyDataConverter/LegacyDataConverter.csproj"
 
@@ -179,7 +188,7 @@ echo "    $DEVTOOLS_PAYLOAD -> $TWEAKER_OUT/DevTools"
 
 echo "==> Writing update bundle manifest"
 MANIFEST_WRITER="$(cygpath -m "$REPO_ROOT/Tools/ReleaseChannel/Write-UpdateBundleManifest.ps1")"
-manifest_args=(-RepositoryRoot "$(cygpath -m "$REPO_ROOT")" -Channel "$UPDATE_CHANNEL")
+manifest_args=(-RepositoryRoot "$(cygpath -m "$REPO_ROOT")" -DistributionRoot "$(cygpath -m "$DIST_DIR")" -Channel "$UPDATE_CHANNEL")
 if [ -n "$UPDATE_BUILD" ]; then
     manifest_args+=(-Build "$UPDATE_BUILD")
 fi

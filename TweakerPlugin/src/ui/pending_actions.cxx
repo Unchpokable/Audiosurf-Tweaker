@@ -3,7 +3,7 @@
 #include "ui/pending_actions.hxx"
 
 #include "ui/plugins/static/notefeed.hxx"
-#include "ui/wire_text.hxx"
+#include "framework/wire_text.hxx"
 
 #include <array>
 #include <chrono>
@@ -41,7 +41,7 @@ tw::ui::pending_actions::send_fn g_send = nullptr;
 std::array<pending_tweak, tw::ui::overlay_state::k_tweak_count> g_pending_tweaks {};
 pending_skin g_pending_skin {};
 
-using tw::ui::wire::percent_encode;
+using tw::framework::wire::percent_encode;
 } // namespace
 
 namespace tw::ui::pending_actions

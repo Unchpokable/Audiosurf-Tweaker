@@ -81,6 +81,10 @@ namespace tw::engine::channels
 [[nodiscard]] A3d_Channel* find_channel(A3d_ChannelGroup* group, const char* name) noexcept;
 [[nodiscard]] A3d_Channel* find_channel_at(A3d_ChannelGroup* group, int index) noexcept;
 
+// A local or exported instance that the graph calls directly. Imports, parameters, and channel
+// selectors are resolved by GetChild before the graph calls their target.
+[[nodiscard]] bool is_concrete(A3d_Channel* channel) noexcept;
+
 // Resolves a channel of an expected family into `out`. Cold path: a by-name lookup is a linear
 // _stricmp scan over the whole group, several thousand channels in XX_StartHere, so a caller keeps
 // the ref rather than resolving per frame.

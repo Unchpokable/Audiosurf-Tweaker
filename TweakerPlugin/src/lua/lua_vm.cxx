@@ -8,19 +8,19 @@
 #include "lua/api/api_hud.hxx"
 #include "lua/api/api_storage.hxx"
 #include "lua/api/api_ui.hxx"
+#include "lua/lua_d3d.hxx"
 #include "lua/lua_prelude.hxx"
+#include "lua/lua_shader.hxx"
 
 #include "plugin/diagnostics.hxx"
 #include "plugin/paths.hxx"
 
 namespace
 {
-lua_State* g_lua = nullptr;
-int g_traceback_ref = LUA_NOREF;
-
-// tw.api_version, read once the prelude has run (it is the only place the number is written down).
-int g_api_version = 0;
-std::string g_last_error;
+struct entry_point {
+    const char* name;
+    void* address;
+};
 
 // Registry references to the prelude's exports, indexed by vm::fn.
 constexpr const char* k_export_names[] = {
@@ -34,13 +34,9 @@ constexpr const char* k_export_names[] = {
     "run_script",
     "reorder",
     "dispatch_ui",
+    "dispatch_dx_frame",
+    "dispatch_dx_draw",
 };
-
-std::array<int, std::size(k_export_names)> g_exports = [] {
-    std::array<int, std::size(k_export_names)> refs {};
-    refs.fill(LUA_NOREF);
-    return refs;
-}();
 
 // **The C side of the ABI, and the only list of it.** Every function a script can reach, by the name
 // the prelude binds it under (tw.abi, prelude/abi.lua), which is its C name.
@@ -49,15 +45,29 @@ std::array<int, std::size(k_export_names)> g_exports = [] {
 // name here that the prelude has no signature for, or one the prelude binds that is missing here,
 // stops the VM from starting, with the name in the error. What used to break silently - inserting an
 // entry mid-list shifted everything after it onto the wrong signature - now cannot. Order is free;
-// entries are grouped by the api/ file that defines them.
-struct entry_point {
-    const char* name;
-    void* address;
-};
-
+// entries are grouped by the module that defines them.
 #define TW_LUA_ENTRY(function) { #function, reinterpret_cast<void*>(&tw::lua::api::function) }
 
 const entry_point k_entry_points[] = {
+    TW_LUA_ENTRY(tw_dx_access),
+    TW_LUA_ENTRY(tw_dx_object_access),
+    TW_LUA_ENTRY(tw_dx_on_draw),
+    TW_LUA_ENTRY(tw_dx_listening),
+    TW_LUA_ENTRY(tw_dx_begin),
+    TW_LUA_ENTRY(tw_dx_end),
+    TW_LUA_ENTRY(tw_dx_finish_draw),
+    TW_LUA_ENTRY(tw_dx_render_state),
+    TW_LUA_ENTRY(tw_dx_sampler_state),
+    TW_LUA_ENTRY(tw_dx_max_anisotropy),
+    TW_LUA_ENTRY(tw_dx_compile_shader),
+    TW_LUA_ENTRY(tw_dx_shader_poll),
+    TW_LUA_ENTRY(tw_dx_shader_cancel),
+    TW_LUA_ENTRY(tw_dx_shader_discard),
+    TW_LUA_ENTRY(tw_dx_shader),
+    TW_LUA_ENTRY(tw_dx_shader_constants),
+    TW_LUA_ENTRY(tw_dx_diffuse),
+    TW_LUA_ENTRY(tw_dx_draw_up),
+
     // api_core
     TW_LUA_ENTRY(tw_script_enter),
     TW_LUA_ENTRY(tw_script_leave),
@@ -160,6 +170,20 @@ const entry_point k_entry_points[] = {
 
 #undef TW_LUA_ENTRY
 
+lua_State* g_lua = nullptr;
+int g_traceback_ref = LUA_NOREF;
+int g_loading_owner = -1;
+
+// tw.api_version, read once the prelude has run (it is the only place the number is written down).
+int g_api_version = 0;
+std::string g_last_error;
+
+std::array<int, std::size(k_export_names)> g_exports = [] {
+    std::array<int, std::size(k_export_names)> refs {};
+    refs.fill(LUA_NOREF);
+    return refs;
+}();
+
 // Runs every prelude section against one private table, which arrives holding the entry points and
 // leaves holding the exports. Leaves nothing on the stack either way.
 bool run_prelude(lua_State* lua) noexcept
@@ -213,27 +237,6 @@ bool run_prelude(lua_State* lua) noexcept
 // The whole file, read through the wide path. luaL_loadfile would have been one call, but it opens the
 // file with fopen and a narrow name - which cannot spell a path the ANSI code page does not cover, and
 // the scripts folder now sits under the game's install, wherever that is.
-bool read_script(const std::filesystem::path& path, std::string& out)
-{
-    std::ifstream file { path, std::ios::binary };
-    if(!file.is_open()) {
-        return false;
-    }
-
-    file.seekg(0, std::ios::end);
-    const std::streamoff size = file.tellg();
-    if(size < 0) {
-        return false;
-    }
-    file.seekg(0, std::ios::beg);
-
-    out.resize(static_cast<std::size_t>(size));
-    if(!out.empty()) {
-        file.read(out.data(), size);
-    }
-
-    return static_cast<bool>(file) || file.eof();
-}
 } // namespace
 
 namespace tw::lua::vm
@@ -333,16 +336,15 @@ int push_traceback() noexcept
 // `owner` is stamped into that environment as __tw_owner, which is how every registration the script
 // makes - now or from a callback minutes later - is attributed back to it. See caller_owner in the
 // prelude's tw.core.
-bool run_file(const std::filesystem::path& path, int owner, std::string& error) noexcept
+int loading_owner() noexcept
+{
+    return g_loading_owner;
+}
+
+bool run_source(const std::filesystem::path& path, std::string_view source, int owner, bool direct3d, std::string& error) noexcept
 {
     if(g_lua == nullptr) {
         error = "the VM is not running";
-        return false;
-    }
-
-    std::string source;
-    if(!read_script(path, source)) {
-        error = "cannot read " + tw::plugin::paths::to_utf8(path.filename());
         return false;
     }
 
@@ -376,7 +378,11 @@ bool run_file(const std::filesystem::path& path, int owner, std::string& error) 
     lua_setmetatable(lua, -2);
     lua_setfenv(lua, -2);
 
-    if(lua_pcall(lua, 1, 1, 0) != 0) {
+    lua_pushboolean(lua, direct3d);
+    const int previous_owner = std::exchange(g_loading_owner, owner);
+    const int result = lua_pcall(lua, 2, 1, 0);
+    g_loading_owner = previous_owner;
+    if(result != 0) {
         error = lua_tostring(lua, -1);
         lua_settop(lua, base);
         return false;

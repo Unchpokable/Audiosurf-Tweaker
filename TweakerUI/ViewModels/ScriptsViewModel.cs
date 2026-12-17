@@ -48,6 +48,7 @@ namespace TweakerUI.ViewModels
         private string _watchedEngine;
         private bool _active;
         private int _scanGeneration;
+        private bool _confirmingApproval;
 
         // The last scan, in scripts.cfg's run order: what the rows follow whenever the plugin's order is not there.
         private IReadOnlyList<GameScript> _scanned = Array.Empty<GameScript>();
@@ -186,6 +187,18 @@ namespace TweakerUI.ViewModels
             if (generation != _scanGeneration)
                 return;
 
+            if (engine != null && !ScriptsOverlayBridge.IsLive && !GameProcessService.IsRunning)
+            {
+                try
+                {
+                    GameScripts.ReconcileApprovals(engine, scripts.Where(script => script.NeedsRevocation).Select(script => script.FileName));
+                }
+                catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
+                {
+                    Logger.Log("Scripts", "Could not save disabled scripts: " + exception.Message);
+                }
+            }
+
             Watch(engine);
             HasScriptsFolder = engine != null && Directory.Exists(PluginInstallation.ScriptsPath(engine));
             _scanned = scripts;
@@ -215,7 +228,7 @@ namespace TweakerUI.ViewModels
         private void ApplyLive(ScriptRowViewModel row)
         {
             row.ApplyLive(ScriptsOverlayBridge.StateOf(row.FileName), ScriptsOverlayBridge.PendingOf(row.FileName));
-            row.CanToggle = CanSwitch(row);
+            row.CanToggle = !_confirmingApproval && CanSwitch(row);
             row.CanReorder = CanSwitch(row);
         }
 
@@ -375,7 +388,7 @@ namespace TweakerUI.ViewModels
             GameRunning = running;
             foreach (var row in Scripts)
             {
-                row.CanToggle = CanSwitch(row);
+                row.CanToggle = !_confirmingApproval && CanSwitch(row);
                 row.CanReorder = CanSwitch(row);
             }
             UpdateNotice();
@@ -419,6 +432,7 @@ namespace TweakerUI.ViewModels
 
             AddWatcher(PluginInstallation.ScriptsPath(engine), "*");
             AddWatcher(Path.GetDirectoryName(ScriptsConfig.PathFor(engine)), ScriptsConfig.FileName);
+            AddWatcher(Path.GetDirectoryName(ScriptsConfig.PathFor(engine)), ScriptsConfig.PendingFileName);
         }
 
         private void AddWatcher(string folder, string filter)
@@ -468,13 +482,38 @@ namespace TweakerUI.ViewModels
         private bool TrySetEnabled(ScriptRowViewModel row, bool enabled)
         {
             var engine = PluginService.EngineDirectory;
-            if (engine == null || row.IsMissing)
+            if (engine == null || row.IsMissing || _confirmingApproval)
                 return false;
 
             // The game is connected: the plugin switches it and writes scripts.cfg. The switch shows the new position
             // now and the row says it is waiting; the bridge's answer or its timeout settles it (ApplyLive).
             if (ScriptsOverlayBridge.IsLive)
             {
+                var state = ScriptsOverlayBridge.StateOf(row.FileName);
+                if (enabled && state != null && state.Requirements != ScriptRequirements.None)
+                {
+                    if (state.ApprovalCandidate == null || state.Requirements != ScriptRequirements.Direct3D)
+                    {
+                        ApplicationNotificationManager.Manager.ShowWarning("Scripts", string.IsNullOrEmpty(state.Message)
+                            ? "Direct3D access needs approval for the current file. Refresh and try again."
+                            : state.Message);
+                        return false;
+                    }
+
+                    if (!IsAlreadyApproved(engine, row.FileName, state.ApprovalCandidate))
+                    {
+                        _ = ConfirmApprovalAsync(engine, row.FileName, state.ApprovalCandidate, live: true);
+                        return false;
+                    }
+                }
+                else if (enabled && row.RequiresDirect3D)
+                {
+                    ScriptsOverlayBridge.Rescan();
+                    ApplicationNotificationManager.Manager.ShowInformation("Scripts",
+                        "Direct3D access requires a current script state from the plugin. Try again after refreshing or update the plugin.");
+                    return false;
+                }
+
                 if (ScriptsOverlayBridge.RequestSet(row.FileName, enabled))
                     return true;
 
@@ -495,7 +534,34 @@ namespace TweakerUI.ViewModels
             try
             {
                 var config = ScriptsConfig.Load(engine);
-                config.SetEnabled(row.FileName, enabled);
+                string approvedHash = null;
+                if (enabled)
+                {
+                    var snapshot = ScriptHeader.ReadSnapshot(Path.Combine(PluginInstallation.ScriptsPath(engine), row.FileName));
+                    if (config.NeedsRevocation(row.FileName, snapshot))
+                    {
+                        config.SetEnabled(row.FileName, false);
+                        config.Save();
+                    }
+                    if (snapshot.Problem is { } problem)
+                    {
+                        ApplicationNotificationManager.Manager.ShowWarning("Scripts", problem);
+                        _ = RefreshAsync();
+                        return false;
+                    }
+                    if (snapshot.Header.Dangerous)
+                    {
+                        if (config.Approval(row.FileName) != snapshot.Hash)
+                        {
+                            _ = ConfirmApprovalAsync(engine, row.FileName, snapshot.Hash, live: false);
+                            return false;
+                        }
+
+                        approvedHash = snapshot.Hash;
+                    }
+                }
+
+                config.SetEnabled(row.FileName, enabled, approvedHash);
                 config.Save();
             }
             catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
@@ -507,6 +573,102 @@ namespace TweakerUI.ViewModels
             var on = Scripts.Count(r => (r == row ? enabled : r.Enabled) && !r.IsMissing);
             Summary = $"{on} of {Scripts.Count(r => !r.IsMissing)} enabled";
             return true;
+        }
+
+        private static bool IsAlreadyApproved(string engine, string file, string hash)
+        {
+            try
+            {
+                var config = ScriptsConfig.Load(engine);
+                return config.IsEnabled(file) && config.Approval(file) == hash;
+            }
+            catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        private async Task ConfirmApprovalAsync(string engine, string file, string hash, bool live)
+        {
+            var connection = ScriptsOverlayBridge.ConnectionRevision;
+            SetApprovalDialogOpen(true);
+            try
+            {
+                var choice = await ApplicationNotificationManager.Manager.AskForChoice("Enable Direct3D script?",
+                    $"{file}\n\nThis script requests direct access to the Direct3D 9 device. "
+                    + $"A script error can disrupt rendering or crash the game.\n\nSHA-256 {hash}",
+                    "Enable", "Cancel");
+                if (choice != 0)
+                    return;
+
+                if (engine != PluginService.EngineDirectory || connection != ScriptsOverlayBridge.ConnectionRevision
+                    || (!live && GameProcessService.IsRunning))
+                {
+                    ApplicationNotificationManager.Manager.ShowWarning("Scripts", "The game connection changed. Try enabling the script again.");
+                    return;
+                }
+
+                if (live)
+                    SendLiveApproval(file, hash);
+                else
+                    SaveOfflineApproval(engine, file, hash);
+            }
+            catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
+            {
+                ApplicationNotificationManager.Manager.ShowError("Scripts", "Could not save script approval: " + exception.Message);
+            }
+            finally
+            {
+                SetApprovalDialogOpen(false);
+                _ = RefreshAsync();
+            }
+        }
+
+        private void SetApprovalDialogOpen(bool open)
+        {
+            _confirmingApproval = open;
+            foreach (var row in Scripts)
+                row.CanToggle = !open && CanSwitch(row);
+        }
+
+        private static void SendLiveApproval(string file, string hash)
+        {
+            var state = ScriptsOverlayBridge.StateOf(file);
+            if (state == null || state.ApprovalCandidate != hash || state.Requirements != ScriptRequirements.Direct3D)
+            {
+                ApplicationNotificationManager.Manager.ShowWarning("Scripts",
+                    "The file changed during confirmation. Review it and try again.");
+                return;
+            }
+
+            if (!ScriptsOverlayBridge.RequestSet(file, true, hash))
+                ApplicationNotificationManager.Manager.ShowError("Scripts", "Could not send the approval to the plugin.");
+        }
+
+        private static void SaveOfflineApproval(string engine, string file, string hash)
+        {
+            var snapshot = ScriptHeader.ReadSnapshot(Path.Combine(PluginInstallation.ScriptsPath(engine), file));
+            var config = ScriptsConfig.Load(engine);
+            if (snapshot.Problem != null || !snapshot.Header.Dangerous || snapshot.Hash != hash)
+            {
+                if (!GameProcessService.IsRunning)
+                {
+                    config.SetEnabled(file, false);
+                    config.Save();
+                }
+                ApplicationNotificationManager.Manager.ShowWarning("Scripts",
+                    "The file changed during confirmation. Review it and try again.");
+                return;
+            }
+
+            if (GameProcessService.IsRunning)
+            {
+                ApplicationNotificationManager.Manager.ShowWarning("Scripts", "The game started. Try enabling the script again.");
+                return;
+            }
+
+            config.SetEnabled(file, true, hash);
+            config.Save();
         }
 
         /// <summary>Puts one bundled script back (<paramref name="row"/>), or all of them (null), after asking.</summary>

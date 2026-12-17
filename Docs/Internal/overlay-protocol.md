@@ -99,7 +99,8 @@ audiosurfHandle.OverlayMessageReceived += (_, payload) => { /* пришёл L3-p
 **Percent-кодек — общий.** Раньше декодер лежал приватно в `ipc/overlay_ipc.cxx`, а энкодер —
 приватно в `ui/pending_actions.cxx`; Quick Player стал бы третьей копией. Обе половины обязаны
 совпадать байт в байт с `Uri.EscapeDataString`/`UnescapeDataString` на хосте, поэтому они вынесены в
-`TweakerPlugin/src/ui/wire_text.hxx|.cxx`, а прежние копии удалены.
+`TweakerPlugin/src/framework/wire_text.hxx|.cxx`. Тот же кодек обрабатывает
+имена в строках допуска `scripts.cfg`.
 
 Нет операции «удалить один скин из списка» или «включить/выключить один твик без имени» — состояние либо целиком заменяется (`SKIN_LIST`, `CURRENT_SKIN`), либо адресуется по имени (`TWEAK_SET`), namespace для будущих операций открыт (`INSTALL_SKIN`, `APPLY_CONFIG` — см. «Чего пока нет»). Третий токен `TWEAK_SET` backward-compatible: старые плагины читают первые два токена и показывают правильное effective-значение без QP-маркера; отсутствие токена новый плагин трактует как `global`.
 

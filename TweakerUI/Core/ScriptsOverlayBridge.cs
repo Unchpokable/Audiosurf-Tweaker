@@ -56,6 +56,9 @@ namespace TweakerUI.Core
         /// <summary>Connected to the plugin: switches go to it, and the states below are its word.</summary>
         public static bool IsLive { get; private set; }
 
+        /// <summary>Changes on each connection transition so a pending UI action cannot target a different session.</summary>
+        public static int ConnectionRevision { get; private set; }
+
         /// <summary>The whole list has arrived since the link came up (SCRIPT_SYNCED).</summary>
         public static bool IsSynced { get; private set; }
 
@@ -105,6 +108,7 @@ namespace TweakerUI.Core
                 return;
 
             IsLive = live;
+            ConnectionRevision++;
             IsSynced = false;
             _states.Clear();
             _pending.Clear();
@@ -175,9 +179,13 @@ namespace TweakerUI.Core
         /// Asks the plugin to switch a script. Returns false when it could not be asked at all (no link). A second
         /// request for the same file while one waits replaces it: the last click wins, and the clock restarts.
         /// </summary>
-        public static bool RequestSet(string fileName, bool enabled)
+        public static bool RequestSet(string fileName, bool enabled, string approvedHash = null)
         {
-            if (!IsLive || !_send(ScriptWire.Set(fileName, enabled)))
+            if (!IsLive || (approvedHash != null && (!enabled || !ScriptSnapshot.IsSha256(approvedHash))))
+                return false;
+
+            var command = approvedHash == null ? ScriptWire.Set(fileName, enabled) : ScriptWire.Approve(fileName, approvedHash);
+            if (!_send(command))
                 return false;
 
             var pending = new Pending { Desired = enabled, Generation = ++_generation };

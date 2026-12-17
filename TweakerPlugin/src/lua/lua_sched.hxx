@@ -1,5 +1,7 @@
 #pragma once
 
+struct IDirect3DDevice9;
+
 // When scripts run, and what happens when one of them misbehaves (lua-engine-fix-roadmap.md §6).
 //
 // **Where the per-script isolation actually lives - and why it is split the way it is.** The
@@ -79,6 +81,8 @@ void unload(int owner) noexcept;
 // The script whose callback is running right now, innermost first; -1 when none is (or the layer's own
 // is). One load: tw.hud.* asks on every drawing call, to know whose box it drew (lua_hud_space).
 [[nodiscard]] int current_owner() noexcept;
+bool dispatch_dx_frame(IDirect3DDevice9* device) noexcept;
+void dispatch_dx_draw(int subscription_id, IDirect3DDevice9* device) noexcept;
 
 // The run order changed (lua_registry::move / set_order): re-sorts the prelude's callback lists and the
 // subscribers of every hooked channel, so the new order holds from the next callback on. Asks the
