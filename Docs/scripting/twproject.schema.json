@@ -44,6 +44,11 @@
       "type": "integer",
       "minimum": 1
     },
+    "requires": {
+      "description": "Capabilities that require the player's approval. direct3d requires API 5 or higher.",
+      "type": "array",
+      "items": { "enum": ["direct3d"] }
+    },
     "build": {
       "type": "object",
       "additionalProperties": false,
@@ -76,5 +81,12 @@
         }
       }
     }
+  },
+  "if": {
+    "required": ["requires"],
+    "properties": { "requires": { "contains": { "const": "direct3d" } } }
+  },
+  "then": {
+    "properties": { "api": { "minimum": 5 } }
   }
 }

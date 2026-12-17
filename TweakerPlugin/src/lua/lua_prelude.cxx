@@ -25,6 +25,7 @@ const tw::lua::prelude::section k_sections[] = {
     { "=tw.callbacks", text::callbacks },
     { "=tw.ui", text::ui },
     { "=tw.storage", text::storage },
+    { "=tw.direct3d", text::direct3d },
     { "=tw.sandbox", text::sandbox },
 };
 } // namespace

@@ -1,6 +1,5 @@
-// No TweakerPlugin PCH here - this TU is shared with smoke_test (see src/ui/CMakeLists.txt) and
-// has no D3D9/Quest3D dependency, only STL. Same convention as overlay_state.cxx.
-#include "ui/wire_text.hxx"
+// This TU is shared with smoke_test and the harness and depends only on the standard library.
+#include "framework/wire_text.hxx"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,7 +26,7 @@ std::uint8_t from_hex(char c) noexcept
 }
 } // namespace
 
-namespace tw::ui::wire
+namespace tw::framework::wire
 {
 std::string percent_encode(std::string_view text)
 {
@@ -85,4 +84,4 @@ std::string_view first_line(std::string_view text, std::size_t limit) noexcept
     }
     return text.substr(0, limit);
 }
-} // namespace tw::ui::wire
+} // namespace tw::framework::wire

@@ -21,9 +21,29 @@ local S = ...
 local P = S.ptrs
 S.ptrs = nil
 
--- Signatures must match the declarations in src/lua/api/*.hxx. extern "C" on x86 MSVC is __cdecl,
+-- Signatures must match src/lua/api/*.hxx and the DX ABI in lua_d3d.hxx and lua_shader.hxx. extern "C" on x86 MSVC is __cdecl,
 -- which is also the FFI's default, so no calling-convention decoration is needed.
 local SIG = {
+    -- lua_d3d
+    tw_dx_access          = "int (*)(int)",
+    tw_dx_object_access   = "int (*)(int)",
+    tw_dx_on_draw         = "int (*)(int, const char*, const char*, int)",
+    tw_dx_listening       = "void (*)(int)",
+    tw_dx_begin           = "uint64_t (*)(void)",
+    tw_dx_end             = "void (*)(void)",
+    tw_dx_finish_draw     = "void (*)(int)",
+    tw_dx_render_state    = "int32_t (*)(uint64_t, uint32_t, uint32_t)",
+    tw_dx_sampler_state   = "int32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t)",
+    tw_dx_max_anisotropy  = "uint32_t (*)(uint64_t)",
+    tw_dx_compile_shader  = "int (*)(int, const char*, int, int, int)",
+    tw_dx_shader_poll     = "int (*)(int, int, const char**)",
+    tw_dx_shader_cancel   = "int (*)(int, int)",
+    tw_dx_shader_discard  = "void (*)(int)",
+    tw_dx_shader          = "int32_t (*)(uint64_t, int)",
+    tw_dx_shader_constants = "int32_t (*)(uint64_t, int, uint32_t, const float*, uint32_t)",
+    tw_dx_diffuse         = "int32_t (*)(uint64_t)",
+    tw_dx_draw_up         = "int32_t (*)(uint64_t, uint32_t, uint32_t, const void*)",
+
     -- api_core
     tw_script_enter       = "int (*)(int, int)",
     tw_script_leave       = "void (*)(int, int, const char*)",

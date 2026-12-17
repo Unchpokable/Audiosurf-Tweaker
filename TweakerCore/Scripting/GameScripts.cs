@@ -33,6 +33,11 @@ namespace TweakerCore.Scripting
 
         public bool Enabled { get; init; }
 
+        /// <summary>Whether scanning found a config entry that needs to be disabled or cleared.</summary>
+        public bool NeedsRevocation { get; init; }
+        /// <summary>The reason shown in the offline Scripts tab when a script cannot be enabled.</summary>
+        public string AdmissionMessage { get; init; }
+
         public ScriptOrigin Origin { get; init; }
 
         /// <summary>A .lua.map lies beside it: twllink built it, and its errors will point into the project's files.</summary>
@@ -102,15 +107,28 @@ namespace TweakerCore.Scripting
             foreach (var file in ScriptOrder.Arrange(files.Where(IsScript), config.Order))
             {
                 var path = Path.Combine(folder, file);
-                var hash = TryHash(path);
+                var snapshot = ScriptHeader.ReadSnapshot(path);
+                var hash = snapshot.Hash;
                 var payloadFile = shipped.GetValueOrDefault(file);
+                var needsRevocation = config.NeedsRevocation(file, snapshot);
+                var admissionMessage = snapshot.Problem;
+                var enabled = config.IsEnabled(file) && !needsRevocation && admissionMessage == null;
+                if (admissionMessage == null)
+                {
+                    if (snapshot.Header.Dangerous && !enabled)
+                        admissionMessage = ScriptSnapshot.ApprovalRequired;
+                    else if (needsRevocation)
+                        admissionMessage = ScriptSnapshot.ApprovalChanged;
+                }
 
                 result.Add(new GameScript
                 {
                     FileName = file,
                     Path = path,
-                    Header = ScriptHeader.Read(path),
-                    Enabled = config.IsEnabled(file),
+                    Header = snapshot.Header,
+                    Enabled = enabled,
+                    NeedsRevocation = needsRevocation,
+                    AdmissionMessage = admissionMessage,
                     Origin = OriginOf(manifest, file, hash),
                     HasMap = present.Contains(file + MapSuffix),
                     Restorable = payloadFile != null && !PluginInstallation.HashesEqual(hash, TryHash(payloadFile)),
@@ -128,7 +146,7 @@ namespace TweakerCore.Scripting
                     FileName = file,
                     Path = Path.Combine(folder, file),
                     Header = ScriptHeader.Read(payloadFile),
-                    Enabled = config.IsEnabled(file),
+                    Enabled = false,
                     Origin = ScriptOrigin.Shipped,
                     Restorable = true,
                     IsMissing = true,
@@ -137,6 +155,29 @@ namespace TweakerCore.Scripting
             }
 
             return result;
+        }
+
+        /// <summary>Persists offline revocations after rechecking the current files and config.</summary>
+        public static void ReconcileApprovals(string engineDirectory, IEnumerable<string> files)
+        {
+            var config = ScriptsConfig.Load(engineDirectory);
+            var folder = PluginInstallation.ScriptsPath(engineDirectory);
+            var changed = false;
+            foreach (var file in files.Concat(config.ApprovedFiles.ToArray()).Distinct(StringComparer.Ordinal))
+            {
+                if (Path.GetFileName(file) != file || !IsScript(file))
+                    continue;
+
+                var snapshot = ScriptHeader.ReadSnapshot(Path.Combine(folder, file));
+                if (config.NeedsRevocation(file, snapshot))
+                {
+                    config.SetEnabled(file, false);
+                    changed = true;
+                }
+            }
+
+            if (changed)
+                config.Save();
         }
 
         /// <summary>

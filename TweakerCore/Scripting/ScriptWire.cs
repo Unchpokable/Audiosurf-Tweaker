@@ -22,7 +22,8 @@ namespace TweakerCore.Scripting
     }
 
     /// <summary>One SCRIPT_STATE line: a script's state as the plugin reports it.</summary>
-    public sealed record ScriptLiveState(string FileName, bool Enabled, ScriptLiveStatus Status, string Message);
+    public sealed record ScriptLiveState(string FileName, bool Enabled, ScriptLiveStatus Status, string Message,
+        ScriptRequirements Requirements = ScriptRequirements.None, string ApprovalCandidate = null);
 
     /// <summary>
     /// The SCRIPT_* half of the TW_OVL grammar, host side (Docs/Internal/overlay-scripts.md). Text in, text out:
@@ -45,6 +46,9 @@ namespace TweakerCore.Scripting
 
         public static string Set(string fileName, bool enabled) =>
             $"{SetOp} {Uri.EscapeDataString(fileName)} {(enabled ? "true" : "false")}";
+
+        public static string Approve(string fileName, string hash) =>
+            $"SCRIPT_APPROVE {Uri.EscapeDataString(fileName)} {hash}";
 
         public static string Reload(string fileName) => $"{ReloadOp} {Uri.EscapeDataString(fileName)}";
 
@@ -102,7 +106,17 @@ namespace TweakerCore.Scripting
             }
 
             var message = tokens.Length > 4 ? Unescape(tokens[4]) : "";
-            state = new ScriptLiveState(Unescape(tokens[1]), enabled, status, message);
+            var requirements = ScriptRequirements.None;
+            string candidate = null;
+            if (tokens.Length >= 7 && uint.TryParse(tokens[5], System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var mask))
+            {
+                requirements = (ScriptRequirements)mask;
+                candidate = ScriptSnapshot.IsSha256(tokens[6]) ? tokens[6] : null;
+                if (tokens[4] == "-")
+                    message = "";
+            }
+            state = new ScriptLiveState(Unescape(tokens[1]), enabled, status, message, requirements, candidate);
             return true;
         }
 

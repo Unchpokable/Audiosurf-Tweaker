@@ -65,6 +65,30 @@ namespace TweakerCore.Tests.Scripting
         }
 
         [Test]
+        public void ReconcileRetiresARemovedApprovalAndKeepsMatchingApprovals()
+        {
+            const string source = "-- @api 6\n-- @requires direct3d\nlocal x = 1\n";
+            _game.Script("removed.lua", source).Script("kept.lua", source).Script("new.lua", source);
+            var hash = ScriptHeader.ReadSnapshot(_game.ScriptPath("kept.lua")).Hash;
+            var config = ScriptsConfig.Load(_game.Engine);
+            config.SetEnabled("removed.lua", true, hash);
+            config.SetEnabled("kept.lua", true, hash);
+            config.Save();
+
+            File.Delete(_game.ScriptPath("removed.lua"));
+            GameScripts.ReconcileApprovals(_game.Engine, new[] { "new.lua" });
+            _game.Script("removed.lua", source);
+
+            config = ScriptsConfig.Load(_game.Engine);
+            Assert.That(config.IsEnabled("removed.lua"), Is.False);
+            Assert.That(config.Approval("removed.lua"), Is.Null);
+            Assert.That(config.IsEnabled("new.lua"), Is.False);
+            Assert.That(config.Approval("kept.lua"), Is.EqualTo(hash));
+            Assert.That(Find("removed.lua").Enabled, Is.False);
+            Assert.That(Find("kept.lua").Enabled, Is.True);
+        }
+
+        [Test]
         public void ADeletedShippedScriptIsListedAsMissing()
         {
             PluginInstallation.Install(_game.Engine, _game.Payload);

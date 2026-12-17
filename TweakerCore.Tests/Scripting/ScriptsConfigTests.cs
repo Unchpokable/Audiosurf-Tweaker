@@ -64,9 +64,76 @@ namespace TweakerCore.Tests.Scripting
             config.Save();
 
             var lines = File.ReadAllLines(ConfigPath);
-            Assert.That(lines[0], Does.StartWith("# Scripts the overlay should not run."));
+            Assert.That(lines[0], Does.StartWith("# Disabled scripts"));
             Assert.That(lines[^1], Is.EqualTo("script.a.lua=0"));
             Assert.That(ScriptsConfig.Load(_game.Engine).IsEnabled("a.lua"), Is.False);
+        }
+
+        [Test]
+        public void AnApprovalSurvivesOrderEditsAndIsRevokedWhenBytesChange()
+        {
+            const string name = "my=script.lua";
+            const string original = "-- @api 5\n-- @requires direct3d\nlocal x = 1\n";
+            _game.Script(name, original);
+            var snapshot = ScriptHeader.ReadSnapshot(_game.ScriptPath(name));
+            WriteConfig("engine.settle_ms=900\nscript.other.lua=0\n");
+
+            var config = ScriptsConfig.Load(_game.Engine);
+            Assert.That(config.NeedsRevocation(name, snapshot), Is.True);
+            config.SetEnabled(name, true, snapshot.Hash);
+            config.SetOrder(new[] { name, "other.lua" });
+            config.Save();
+
+            config = ScriptsConfig.Load(_game.Engine);
+            Assert.That(config.Approval(name), Is.EqualTo(snapshot.Hash));
+            Assert.That(config.NeedsRevocation(name, snapshot), Is.False);
+            Assert.That(File.ReadAllText(ConfigPath), Does.Contain("approval.my%3Dscript.lua="));
+
+            _game.Script(name, "-- @api 5\nlocal x = 2\n");
+            GameScripts.ReconcileApprovals(_game.Engine, new[] { name });
+            _game.Script(name, original);
+
+            config = ScriptsConfig.Load(_game.Engine);
+            Assert.That(config.Approval(name), Is.Null);
+            Assert.That(config.IsEnabled(name), Is.False);
+            Assert.That(config.IsEnabled("other.lua"), Is.False);
+            Assert.That(config.Order, Is.EqualTo(new[] { name, "other.lua" }));
+            Assert.That(File.ReadAllText(ConfigPath), Does.Contain("engine.settle_ms=900"));
+        }
+
+        [Test]
+        public void DuplicateApprovalLinesAreInvalidAndDisableClearsAllOfThem()
+        {
+            var hash = new string('a', 64);
+            WriteConfig($"approval.a.lua={hash}\napproval.%61.lua={hash}\n");
+            var config = ScriptsConfig.Load(_game.Engine);
+            Assert.That(config.Approval("a.lua"), Is.Empty);
+            config.SetEnabled("a.lua", false);
+            config.Save();
+            Assert.That(ScriptsConfig.Load(_game.Engine).Approval("a.lua"), Is.Null);
+        }
+
+        [Test]
+        public void RevocationIsReadWhileTheMainConfigIsLocked()
+        {
+            if (!System.OperatingSystem.IsWindows())
+                Assert.Ignore("Windows file sharing semantics");
+
+            var hash = new string('a', 64);
+            WriteConfig($"approval.a.lua={hash}\nengine.settle_ms=900\n");
+            using (File.Open(ConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var config = ScriptsConfig.Load(_game.Engine);
+                config.SetEnabled("a.lua", false);
+                config.Save();
+
+                var reloaded = ScriptsConfig.Load(_game.Engine);
+                Assert.That(reloaded.IsEnabled("a.lua"), Is.False);
+                Assert.That(reloaded.Approval("a.lua"), Is.Null);
+            }
+
+            ScriptsConfig.Load(_game.Engine).Save();
+            Assert.That(File.ReadAllText(ConfigPath), Does.Contain("script.a.lua=0").And.Contain("engine.settle_ms=900"));
         }
 
         [Test]

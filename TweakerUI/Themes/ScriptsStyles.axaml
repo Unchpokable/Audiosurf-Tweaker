@@ -127,5 +127,11 @@
     <Style Selector="Border.SMBadge.Missing > TextBlock">
         <Setter Property="Foreground" Value="#FFB0413C"/>
     </Style>
+    <Style Selector="Border.SMBadge.Dangerous">
+        <Setter Property="BorderBrush" Value="#FFD39A2C"/>
+    </Style>
+    <Style Selector="Border.SMBadge.Dangerous > TextBlock">
+        <Setter Property="Foreground" Value="#FFD39A2C"/>
+    </Style>
 
 </Styles>

@@ -30,7 +30,7 @@ namespace TweakerLuaLinker.Api
         private static readonly Regex _code = new(@"`([^`]+)`", RegexOptions.CultureInvariant);
         /// <summary>Every receiver the reference documents methods on.</summary>
         public static readonly IReadOnlyList<string> Receivers =
-            ["handle", "array", "mute", "tab", "parent", "control", "choice", "list", "button", "paragraph"];
+            ["handle", "array", "mute", "tab", "parent", "control", "choice", "list", "button", "paragraph", "state", "object", "job"];
 
         private static readonly Regex _name = new(
             @"^(tw(?:\.[A-Za-z_][A-Za-z0-9_]*)+|(?:" + string.Join("|", Receivers) + @"):[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant);
@@ -49,6 +49,9 @@ namespace TweakerLuaLinker.Api
                 "list" => ["ListHandle"],
                 "button" => ["ButtonHandle"],
                 "paragraph" => ["ParagraphHandle"],
+                "state" => ["StateStack"],
+                "object" => ["Object3DChannel"],
+                "job" => ["ShaderJob"],
                 _ => [],
             };
         }

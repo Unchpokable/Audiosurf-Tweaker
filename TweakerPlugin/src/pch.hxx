@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <bcrypt.h>
 #include <process.h>
 #include <tlhelp32.h>
 // UNICODE_STRING, for the loader's DLL notifications (framework/loader_watch).
@@ -23,7 +24,7 @@
 #include <d3dx9.h>
 #include <d3dx9math.h>
 
-// ID3D10Blob and ID3DInclude, for compiling HLSL in-process (skybox/sky_compile). Deliberately
+// ID3D10Blob and ID3DInclude, for compiling HLSL in-process (framework/hlsl). Deliberately
 // D3Dcommon.h and not D3Dcompiler.h: the latter drags in the whole D3D11 reflection surface for a
 // 32-bit D3D9 plugin, and the one function we call is resolved through GetProcAddress anyway - so
 // its signature is declared where it is used, next to the other hook typedefs in this project.
@@ -67,6 +68,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cassert>
 #include <cctype>
 #include <charconv>
@@ -87,6 +89,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>

@@ -17,6 +17,7 @@ using tw::engine::resolve_status;
 // offsets - the +0x10 here has nothing to do with slot 4 in channel_kind.cxx.
 constexpr std::size_t k_calculated_at_offset = 0x10;
 constexpr std::size_t k_ignore_tree_count_offset = 0x60;
+constexpr std::size_t k_interface_type_offset = 0x18;
 
 // The tree count rings at 30000, so no value outside that range can ever compare equal to it -
 // which is all it takes to make CheckRenderCount treat the channel as stale.
@@ -91,6 +92,17 @@ A3d_Channel* find_channel_at(A3d_ChannelGroup* group, int index) noexcept
 
     const auto get = reinterpret_cast<symbols::channel_by_index_fn>(symbols::groups().channel_by_index);
     return get(group, nullptr, index);
+}
+
+bool is_concrete(A3d_Channel* channel) noexcept
+{
+    if(channel == nullptr) {
+        return false;
+    }
+
+    // The field tested by HighPoly!A3d_Channel::GetChild. See lua-audit-journal.md, A9.
+    const auto type = *reinterpret_cast<const int*>(reinterpret_cast<const std::byte*>(channel) + k_interface_type_offset);
+    return type == ACO_NORMAL || type == ACO_PUBLIC;
 }
 
 resolve_status resolve(const char* group, const char* name, kind want, channel_ref& out, kind* actual) noexcept

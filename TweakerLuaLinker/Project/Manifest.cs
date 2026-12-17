@@ -26,6 +26,8 @@ namespace TweakerLuaLinker.Project
         public required string Description { get; init; }
         public required int Api { get; init; }
 
+        public IReadOnlyList<string> Requires { get; init; } = [];
+
         public CommentMode Comments { get; init; } = CommentMode.Keep;
 
         /// <summary>Project-relative paths, forward slashes, in manifest order.</summary>

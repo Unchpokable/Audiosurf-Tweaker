@@ -9,13 +9,16 @@
 #include "framework/channel_shim.hxx"
 
 #include "lua/api/api_channels.hxx"
+#include "lua/lua_d3d.hxx"
 #include "lua/lua_diag.hxx"
 #include "lua/lua_registry.hxx"
 #include "lua/lua_sched.hxx"
 
 namespace
 {
-// One per tw.on_call / tw.mute subscription. Only the id crosses back into Lua: C never holds a Lua
+enum class hook_kind { call, mute, draw };
+
+// One per channel subscription. Only the id crosses back into Lua: C never holds a Lua
 // value, so there is nothing here for the collector to interact with and nothing to unregister in
 // the right order.
 struct subscription {
@@ -43,7 +46,7 @@ struct subscription {
     // A mute answers "do not run the original" from C and never enters the VM. Kept in the same
     // table as the Lua subscriptions so one clear releases both, and so a script cannot mute and
     // observe the same channel through two vtable copies.
-    bool mute;
+    hook_kind kind;
     bool enabled;
 };
 
@@ -78,7 +81,7 @@ bool dispatch_channel_call(A3d_Channel* /*channel*/, void* user, tw::framework::
         return true;
     }
 
-    if(record->mute) [[unlikely]] {
+    if(record->kind == hook_kind::mute) [[unlikely]] {
         // The whole reason a mute is not just an on_call handler that returns false: this is the
         // entire cost of one, on a node the game calls every frame for the rest of the session.
         return !record->enabled;
@@ -107,7 +110,15 @@ bool dispatch_channel_call(A3d_Channel* /*channel*/, void* user, tw::framework::
 // that stays silent forever is worse than a noisy one.
 void report_missing_target(const subscription& record, tw::lua::api::resolve_status status) noexcept
 {
-    const char* const what = record.mute ? "tw.mute" : "tw.on_call";
+    const char* const what = record.kind == hook_kind::draw ? "tw.dx.object3d_ch:on_draw"
+        : record.kind == hook_kind::mute ? "tw.mute" : "tw.on_call";
+
+    if(status == tw::lua::api::resolve_wrong_kind) {
+        const auto key = record.index >= 0 ? std::format("#{}", record.index) : record.channel_name;
+        tw::lua::diag::report(record.owner, tw::lua::diag::level::error, what,
+            std::format("{}.{}: expected a concrete 3D Object channel (ImportObject requires API 8)", record.group_name, key));
+        return;
+    }
 
     if(status == tw::lua::api::resolve_unusable) {
         tw::lua::diag::report(record.owner, tw::lua::diag::level::error, what,
@@ -171,7 +182,16 @@ tw::lua::api::resolve_status attach_subscription(subscription* record) noexcept
     // The record doubles as the subscriber key: it is unique per subscription, which is exactly what
     // the shim needs to tell two scripts watching the same channel apart. The group goes with it so
     // that the shim can be torn off the whole group at once when it is destroyed.
-    if(!tw::framework::channel_shim::subscribe(channel, group, &dispatch_channel_call, record, order_key(*record))) {
+    if(record->kind == hook_kind::draw) {
+        const auto* owner = tw::lua::registry::find(record->owner);
+        if(owner == nullptr || !tw::lua::d3d::is_object(channel, owner->api)) {
+            return tw::lua::api::resolve_wrong_kind;
+        }
+    }
+    const bool attached = record->kind == hook_kind::draw
+        ? tw::lua::d3d::subscribe_draw(channel, group, record->id, order_key(*record))
+        : tw::framework::channel_shim::subscribe(channel, group, &dispatch_channel_call, record, order_key(*record));
+    if(!attached) {
         return tw::lua::api::resolve_unusable;
     }
 
@@ -192,8 +212,15 @@ tw::lua::api::resolve_status attach_subscription(subscription* record) noexcept
 // -1 still means "this will not happen": either the group is loaded and has no such channel - a
 // final answer, because a group's channel list does not change once it is loaded - or the channel
 // could not be hooked. Both are reported here rather than left for Lua to count misses.
+bool failed_target(tw::lua::api::resolve_status status) noexcept
+{
+    return status == tw::lua::api::resolve_no_channel
+        || status == tw::lua::api::resolve_wrong_kind
+        || status == tw::lua::api::resolve_unusable;
+}
+
 int resolve_and_subscribe(
-    const char* group_name, const char* channel_name, int index, int owner, int after, bool mute, int* out) noexcept
+    const char* group_name, const char* channel_name, int index, int owner, int after, hook_kind kind, int* out) noexcept
 {
     const auto set = [out](tw::lua::api::resolve_status status) {
         if(out != nullptr) {
@@ -217,12 +244,12 @@ int resolve_and_subscribe(
     record->channel_name = channel_name != nullptr ? channel_name : "";
     record->index = channel_name != nullptr ? -1 : index;
     record->after = after != 0;
-    record->mute = mute;
+    record->kind = kind;
     record->enabled = true;
 
     const tw::lua::api::resolve_status status = attach_subscription(record);
 
-    if(status == tw::lua::api::resolve_no_channel || status == tw::lua::api::resolve_unusable) {
+    if(failed_target(status)) {
         report_missing_target(*record, status);
         delete record;
         set(status);
@@ -244,6 +271,9 @@ void on_group_unloading(A3d_ChannelGroup* group, tw::engine::groups::generation 
 {
     for(subscription* record : g_subscriptions) {
         if(record->group == group) {
+            if(record->kind == hook_kind::draw) {
+                tw::lua::d3d::unsubscribe_draw(record->channel, record->id);
+            }
             record->channel = nullptr;
             record->group = nullptr;
             record->gen = tw::engine::groups::no_generation;
@@ -260,8 +290,8 @@ void on_groups_changed() noexcept
             continue;
         }
 
-        if(attach_subscription(record) == tw::lua::api::resolve_no_channel) {
-            report_missing_target(*record, tw::lua::api::resolve_no_channel);
+        if(const auto status = attach_subscription(record); failed_target(status)) {
+            report_missing_target(*record, status);
         }
     }
 }
@@ -272,28 +302,36 @@ namespace tw::lua::api
 extern "C" {
 int tw_on_call(int owner, const char* group_name, const char* channel_name, int after, int* out) noexcept
 {
-    return resolve_and_subscribe(group_name, channel_name, 0, owner, after, false, out);
+    return resolve_and_subscribe(group_name, channel_name, 0, owner, after, hook_kind::call, out);
 }
 
 int tw_on_call_at(int owner, const char* group_name, int index, int after, int* out) noexcept
 {
-    return resolve_and_subscribe(group_name, nullptr, index, owner, after, false, out);
+    return resolve_and_subscribe(group_name, nullptr, index, owner, after, hook_kind::call, out);
 }
 
 int tw_mute(int owner, const char* group_name, const char* channel_name, int* out) noexcept
 {
-    return resolve_and_subscribe(group_name, channel_name, 0, owner, 0, true, out);
+    return resolve_and_subscribe(group_name, channel_name, 0, owner, 0, hook_kind::mute, out);
 }
 
 int tw_mute_at(int owner, const char* group_name, int index, int* out) noexcept
 {
-    return resolve_and_subscribe(group_name, nullptr, index, owner, 0, true, out);
+    return resolve_and_subscribe(group_name, nullptr, index, owner, 0, hook_kind::mute, out);
+}
+
+int tw_dx_on_draw(int owner, const char* group_name, const char* channel_name, int index) noexcept
+{
+    if(!tw_dx_object_access(owner) || (channel_name == nullptr && index < 0)) {
+        return -1;
+    }
+    return resolve_and_subscribe(group_name, channel_name, index, owner, 0, hook_kind::draw, nullptr);
 }
 
 void tw_mute_set(int id, int enable) noexcept
 {
     subscription* record = find_subscription(id);
-    if(record == nullptr || !record->mute) {
+    if(record == nullptr || record->kind != hook_kind::mute) {
         return;
     }
 
@@ -308,6 +346,9 @@ void unsubscribe_owner(int owner) noexcept
     std::vector<void*> doomed;
     for(subscription* record : g_subscriptions) {
         if(record->owner == owner) {
+            if(record->kind == hook_kind::draw) {
+                tw::lua::d3d::unsubscribe_draw(record->channel, record->id);
+            }
             doomed.push_back(record);
         }
     }
@@ -390,6 +431,11 @@ int shared_channel_count() noexcept
 void reorder_subscriptions() noexcept
 {
     tw::framework::channel_shim::reorder(&order_of);
+    for(auto* record : g_subscriptions) {
+        if(record->kind == hook_kind::draw && record->channel != nullptr) {
+            tw::lua::d3d::reorder_draw(record->channel, record->id, order_key(*record));
+        }
+    }
 }
 
 void install_engine_listeners() noexcept

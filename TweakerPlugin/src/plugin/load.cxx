@@ -7,6 +7,7 @@
 #include "engine/engine_groups.hxx"
 #include "engine/engine_state.hxx"
 #include "engine/engine_symbols.hxx"
+#include "engine/object_data_hook.hxx"
 
 #include "framework/d3d9_hooks.hxx"
 #include "framework/dinput8_hooks.hxx"
@@ -15,6 +16,7 @@
 #include "framework/ready.hxx"
 #include "framework/texture_hook.hxx"
 
+#include "plugin/bg_work.hxx"
 #include "plugin/boot_log.hxx"
 #include "plugin/diagnostics.hxx"
 #include "plugin/globals.hxx"
@@ -310,6 +312,8 @@ void run_startup(HMODULE module)
     // early load is already installed and already counting frames, and is holding its subscribers back
     // until framework::ready goes up a few lines below.
     tw::lua::host::initialize();
+    tw::engine::object_data_hook::initialize();
+    tw::engine::control::subscribe_post(&tw::plugin::bg_work::poll);
 
     tw::framework::d3d9::attach_device_bind_listener(&on_device_bound, nullptr);
 

@@ -36,6 +36,8 @@ enum class fn {
     run_script,
     reorder,
     dispatch_ui,
+    dispatch_dx_frame,
+    dispatch_dx_draw,
 };
 
 // Pushes that function. False (and nothing pushed) when the VM is not up.
@@ -48,7 +50,8 @@ int push_traceback() noexcept;
 // Runs `path` as script `owner`: its own environment chained to _G, __tw_owner stamped into it, the
 // body run by the prelude with the registration window open. On failure `error` holds the message
 // with its traceback.
-bool run_file(const std::filesystem::path& path, int owner, std::string& error) noexcept;
+bool run_source(const std::filesystem::path& path, std::string_view source, int owner, bool direct3d, std::string& error) noexcept;
+[[nodiscard]] int loading_owner() noexcept;
 
 // The last VM-level failure - LuaJIT could not start, the prelude did not load. Not a script's error:
 // those belong to the script (lua_script, lua_diag).

@@ -25,9 +25,11 @@ enum class callback : int {
     group = 6,
     unload = 7,
     ui = 8, // a script's own control changed, or its button was clicked (tw.ui, lua_tabs) - on_change / on_click
+    dx_frame = 9,
+    dx_draw = 10,
 };
 
-inline constexpr int k_callback_count = 9;
+inline constexpr int k_callback_count = 11;
 
 // The owner number that means "the scripting layer itself, not a script": diagnostics it files, hooks it
 // takes. Every other negative number is not an owner at all.
@@ -47,6 +49,20 @@ enum class script_state {
 };
 
 [[nodiscard]] const char* state_name(script_state state) noexcept;
+
+enum class script_requirement : unsigned {
+    none = 0,
+    direct3d = 1u << 0,
+};
+
+inline constexpr std::string_view k_direct3d_requirement = "direct3d";
+inline constexpr int k_direct3d_admission_api = 5;
+inline constexpr int k_direct3d_frame_api = 6;
+inline constexpr int k_direct3d_object_api = 7;
+inline constexpr int k_direct3d_import_object_api = 8;
+inline constexpr int k_direct3d_shader_api = 9;
+inline constexpr std::string_view k_disable_unsaved_message =
+    "Disabled for this session. Could not save scripts.cfg. The script may run again after restart.";
 
 struct script_health {
     bool suspended = false;
@@ -78,6 +94,11 @@ struct script {
     std::string version;
     std::string description;
     int api = 0; // `-- @api N` from the header, written by twllink; 0 for a script that does not say
+    script_requirement requirements = script_requirement::none;
+    std::string requirement_error;
+    std::string approval_candidate; // SHA-256 of the last readable, compatible restricted snapshot
+    std::string admission_message;
+    bool disable_unsaved = false;
 
     bool enabled = false;
     bool missing = false; // the file was not there at the last rescan; never enabled, never failed while set
@@ -89,13 +110,27 @@ struct script {
     line_map map;
 
     script_health health;
+
+    [[nodiscard]] bool dangerous() const noexcept
+    {
+        return requirements != script_requirement::none;
+    }
+
+    [[nodiscard]] bool requires_direct3d() const noexcept
+    {
+        return (static_cast<unsigned>(requirements) & static_cast<unsigned>(script_requirement::direct3d)) != 0;
+    }
 };
 
 // Reads the `-- @key value` header annotations without executing anything.
 //
 // Executing is exactly what must not happen here: the tab lists scripts the user has turned off, and
 // running one to find out what it calls itself would defeat the point of having turned it off.
+void read_header(script& entry, std::string_view source) noexcept;
 void read_header(script& entry) noexcept;
+[[nodiscard]] bool read_source(const std::filesystem::path& path, std::string& source) noexcept;
+[[nodiscard]] std::string sha256(std::string_view source);
+[[nodiscard]] bool valid_sha256(std::string_view hash) noexcept;
 
 // Back to a clean slate: nothing suspended, no errors counted, no time on the clock. What loading a
 // script from disk means for its health.

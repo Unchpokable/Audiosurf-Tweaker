@@ -7,7 +7,7 @@
 
 #include "plugin/diagnostics.hxx"
 
-#include "ui/wire_text.hxx"
+#include "framework/wire_text.hxx"
 
 namespace
 {
@@ -25,6 +25,7 @@ struct command {
     bool enabled = false;
     // SCRIPT_ORDER's file names, top first.
     std::vector<std::string> files;
+    std::string approved_hash;
 };
 
 // Posted from WndProc, emptied at the engine frame boundary. `g_mail` is what keeps the empty case to one
@@ -73,7 +74,7 @@ bool connected() noexcept
 
 void send_state(std::string_view file, std::string_view description)
 {
-    (void)g_send(std::format("SCRIPT_STATE {} {}", tw::ui::wire::percent_encode(file), description));
+    (void)g_send(std::format("SCRIPT_STATE {} {}", tw::framework::wire::percent_encode(file), description));
 }
 
 // The record behind a file name, rescanning first when there is none or it has no file: a command about a
@@ -100,7 +101,7 @@ std::string order_line()
     for(const int id : tw::lua::registry::order()) {
         if(const tw::lua::script* const entry = tw::lua::registry::find(id); entry != nullptr) {
             line += ' ';
-            line += tw::ui::wire::percent_encode(entry->file);
+            line += tw::framework::wire::percent_encode(entry->file);
         }
     }
 
@@ -180,7 +181,7 @@ void carry_out(std::span<const command> commands)
             }
 
             if(entry.kind == command_kind::set) {
-                (void)tw::lua::registry::set_enabled(script->id, entry.enabled);
+                (void)tw::lua::registry::set_enabled(script->id, entry.enabled, entry.approved_hash);
             }
             else {
                 tw::lua::registry::reload(script->id);
@@ -231,7 +232,17 @@ void handle_op(std::string_view op, std::string_view rest)
         if(first.empty() || (flag != "true" && flag != "false")) {
             return;
         }
-        post(command { command_kind::set, tw::ui::wire::percent_decode(first), flag == "true" });
+        post(command { command_kind::set, tw::framework::wire::percent_decode(first), flag == "true" });
+        return;
+    }
+
+    if(op == "SCRIPT_APPROVE") {
+        const auto [hash, extra] = split_token(tail);
+        if(!first.empty() && extra.empty() && tw::lua::valid_sha256(hash)) {
+            command entry { command_kind::set, tw::framework::wire::percent_decode(first), true };
+            entry.approved_hash = hash;
+            post(std::move(entry));
+        }
         return;
     }
 
@@ -239,7 +250,7 @@ void handle_op(std::string_view op, std::string_view rest)
         if(first.empty()) {
             return;
         }
-        post(command { command_kind::reload, tw::ui::wire::percent_decode(first), false });
+        post(command { command_kind::reload, tw::framework::wire::percent_decode(first), false });
         return;
     }
 
@@ -253,7 +264,7 @@ void handle_op(std::string_view op, std::string_view rest)
         for(std::string_view tail_files = rest; !tail_files.empty();) {
             const auto [name, after] = split_token(tail_files);
             if(!name.empty()) {
-                entry.files.push_back(tw::ui::wire::percent_decode(name));
+                entry.files.push_back(tw::framework::wire::percent_decode(name));
             }
             tail_files = after;
         }
@@ -303,20 +314,25 @@ std::string describe(const script& entry)
 
     if(entry.failed) {
         status = "failed";
-        message = tw::ui::wire::first_line(entry.error);
+        message = tw::framework::wire::first_line(entry.error);
     }
     else if(!entry.enabled) {
         status = "off";
+        message = entry.disable_unsaved ? k_disable_unsaved_message : entry.admission_message;
     }
     else if(entry.health.suspended) {
         status = "suspended";
-        message = tw::ui::wire::first_line(entry.health.reason);
+        message = tw::framework::wire::first_line(entry.health.reason);
     }
 
     std::string text = std::format("{} {}", entry.enabled ? "true" : "false", status);
-    if(!message.empty()) {
+    if(!message.empty() || entry.dangerous()) {
         text += ' ';
-        text += tw::ui::wire::percent_encode(message);
+        text += message.empty() ? "-" : tw::framework::wire::percent_encode(message);
+    }
+    if(entry.dangerous()) {
+        const std::string_view candidate = entry.approval_candidate.empty() ? "-" : std::string_view { entry.approval_candidate };
+        text += std::format(" {} {}", static_cast<unsigned>(entry.requirements), candidate);
     }
 
     return text;

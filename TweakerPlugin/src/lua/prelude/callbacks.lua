@@ -29,17 +29,17 @@ S.K_UI = 8 -- tw.ui's on_change / on_click, run by the tw.ui section
 -- budget. Running out of either budget is what suspends a script; nothing a script does can suspend
 -- another one.
 --
--- Returns whether it ran, and the handler's first result. A script that did not run is how a
+-- Returns whether it ran, the handler's first result, and whether it succeeded. A script that did not run is how a
 -- caller tells "suspended" from "ran and returned nothing". Up to two arguments go to the handler.
 local function guarded(owner, kind, fn, arg, arg2)
     if C_enter(owner, kind) == 0 then return false end
     local ok, result = xpcall(fn, traceback, arg, arg2)
     if ok then
         C_leave(owner, kind, nil)
-        return true, result
+        return true, result, true
     end
     C_leave(owner, kind, tostring(result))
-    return true, nil
+    return true, nil, false
 end
 
 -- **Registration happens while a script loads, or from its on_ready, and nowhere else.** Order of
@@ -102,7 +102,17 @@ local function enlist(list, rec)
 end
 
 local handlers = {}
+local dx_handlers = {}
+local K_DX_FRAME = 9
+local K_DX_DRAW = 10
 local before_ready_count = 0
+
+function S.enlist_dx(owner, fn)
+    if not may_register(owner, "tw.dx.on_frame", fn) then return end
+    local first = #dx_handlers == 0
+    enlist(dx_handlers, { fn = fn, owner = owner })
+    if first then C.tw_dx_listening(1) end
+end
 
 -- Drawing. Runs every frame of the overlay, inside its ImGui frame, and only once the game is up -
 -- unless `opts.before_ready` is set, which is for the rare script that really does want to put
@@ -193,6 +203,14 @@ end
 -- group that had gone away comes back, which is what every run does to the `Renderer` pool. The id
 -- never changes, so this table needs no maintenance across any of that.
 local call_handlers = {}
+
+function S.enlist_dx_draw(owner, group, name, index, fn)
+    if not may_register(owner, "tw.dx.object3d_ch:on_draw", fn) then return end
+    local id = C.tw_dx_on_draw(owner, group, name, index)
+    if id >= 0 then
+        call_handlers[id] = { fn = fn, owner = owner }
+    end
+end
 
 -- `when` is "after" (default) or "before". After is what an event consumer wants: the Do_* handler
 -- has run, so whatever it wrote is readable.
@@ -300,6 +318,32 @@ function exports.dispatch_frame(loading_screen)
     end
 end
 
+-- Owns one callback's StateStack. S.call_dx opens it inside the guarded call,
+-- and draw settings are merged on success before the token is invalidated.
+local function guarded_dx(owner, kind, fn, device)
+    local _, _, ok = guarded(owner, kind, S.call_dx, fn, device)
+    if kind == K_DX_DRAW then
+        C.tw_dx_finish_draw(ok and 1 or 0)
+    end
+    C.tw_dx_end()
+end
+
+function exports.dispatch_dx_frame(pointer)
+    tw.frame = C_frame()
+    local device = S.dx_device(pointer)
+    for i = 1, #dx_handlers do
+        local handler = dx_handlers[i]
+        guarded_dx(handler.owner, K_DX_FRAME, handler.fn, device)
+    end
+end
+
+function exports.dispatch_dx_draw(id, pointer)
+    local rec = call_handlers[id]
+    if rec == nil then return end
+    tw.frame = C_frame()
+    guarded_dx(rec.owner, K_DX_DRAW, rec.fn, S.dx_device(pointer))
+end
+
 function exports.dispatch_tick()
     tw.frame = C_frame()
 
@@ -367,9 +411,19 @@ end
 
 -- Runs one script's body, with the registration window open. `chunk` already carries the script's
 -- environment. Returns nil, or the error with its traceback.
-function exports.run_script(chunk)
+local function run_direct3d_script(chunk)
+    getfenv(chunk).tw = S.make_dx_tw()
+    return chunk()
+end
+
+function exports.run_script(chunk, direct3d)
     loading = true
-    local ok, err = xpcall(chunk, traceback)
+    local ok, err
+    if direct3d then
+        ok, err = xpcall(run_direct3d_script, traceback, chunk)
+    else
+        ok, err = xpcall(chunk, traceback)
+    end
     loading = false
     if ok then return nil end
     return tostring(err)
@@ -379,7 +433,7 @@ end
 -- script, registration order still decides. Channel subscribers are C's half (api_hooks), done by the
 -- caller right after this.
 function exports.reorder()
-    local lists = { handlers, ticks, post_ticks, ready_waiting, state_handlers, group_handlers, unloads }
+    local lists = { handlers, dx_handlers, ticks, post_ticks, ready_waiting, state_handlers, group_handlers, unloads }
     for _, list in ipairs(lists) do
         for i = 1, #list do
             list[i].place = C_order(list[i].owner)
@@ -409,6 +463,10 @@ function exports.unload_owner(id)
     end
 
     drop(handlers, id)
+    if #dx_handlers > 0 then
+        drop(dx_handlers, id)
+        if #dx_handlers == 0 then C.tw_dx_listening(0) end
+    end
     drop(ticks, id)
     drop(post_ticks, id)
     drop(ready_waiting, id)

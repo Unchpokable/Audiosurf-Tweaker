@@ -55,6 +55,7 @@ namespace TweakerLuaLinker.Diagnostics
         public const string GlobalAssigned = "TW0305";
         public const string UnknownGlobal = "TW0306";
         public const string UnknownLibraryName = "TW0307";
+        public const string ApiCapability = "TW0308";
 
         private static readonly HashSet<string> _warnings = new()
         {
@@ -75,7 +76,7 @@ namespace TweakerLuaLinker.Diagnostics
             MainMissing, SyntaxError, DynamicRequire, ModuleNotFound, ModuleNameInvalid, ModuleNameCase,
             RequireCycle, RequireMain, UnreachableModule, SourceUnreadable,
             OutputWriteFailed, BundleInvalid, InstallFailed,
-            SandboxRemoved, UnknownTwName, NewerThanTarget, WritesTw, GlobalAssigned, UnknownGlobal, UnknownLibraryName,
+            SandboxRemoved, UnknownTwName, NewerThanTarget, WritesTw, GlobalAssigned, UnknownGlobal, UnknownLibraryName, ApiCapability,
         };
 
         public static IReadOnlyCollection<string> All => _all;

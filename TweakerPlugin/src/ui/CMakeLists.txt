@@ -9,7 +9,6 @@ add_library(tweaker_ui STATIC
     overlay_state.cxx
     overlay_config.cxx
     pending_actions.cxx
-    wire_text.cxx
     qp/qp_catalog.cxx
     qp/qp_state.cxx
     qp/qp_wire.cxx
@@ -49,7 +48,7 @@ target_link_libraries(tweaker_ui PUBLIC imgui)
 # texture_cache.cxx decodes via stb_image, image/svg.cxx rasterizes via lunasvg and downsamples via
 # stb_image_resize2, and both read packed assets via tw::resource. All PRIVATE - tweaker_ui's own
 # public headers expose nothing but ImTextureID.
-target_link_libraries(tweaker_ui PRIVATE libstb lunasvg tweaker_resource)
+target_link_libraries(tweaker_ui PRIVATE libstb lunasvg tweaker_resource tweaker_wire_text)
 
 # Remaining overlay/plugin sources stay on the DLL target.
 target_sources(TweakerPlugin PRIVATE

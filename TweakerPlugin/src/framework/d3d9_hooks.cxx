@@ -1,6 +1,7 @@
 #include "pch.hxx"
 
 #include "framework/d3d9_hooks.hxx"
+
 #include "framework/d3d9_state.hxx"
 #include "framework/detour_transaction.hxx"
 #include "framework/present_channel.hxx"
@@ -23,6 +24,31 @@ using set_texture_fn = long(__stdcall*)(LPDIRECT3DDEVICE9, DWORD, IDirect3DBaseT
 using draw_primitive_fn = long(__stdcall*)(LPDIRECT3DDEVICE9, D3DPRIMITIVETYPE, UINT, UINT);
 using draw_indexed_primitive_fn = long(__stdcall*)(LPDIRECT3DDEVICE9, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 
+enum class overlay_scene : std::uint8_t {
+    // The game's own last scene of the frame, still open: the pass runs from the EndScene that closes it.
+    game,
+    // None is open (we are at Present): the pass opens and closes one of its own.
+    own,
+};
+
+// Every vtable entry this module detours - off a throwaway device in the late load, off the game's own
+// first device in the early one.
+struct resolved_entries {
+    void* create_device;
+    void* reset;
+    void* end_scene;
+    void* present;
+    // Off the device's implicit swap chain rather than the device itself, and the only entry here
+    // allowed to stay null: a device that will not hand out a swap chain still gives us every other
+    // hook, and the device-level Present covers the case the game actually uses.
+    void* swap_chain_present;
+    void* set_texture;
+    void* draw_primitive;
+    void* draw_indexed_primitive;
+};
+
+constexpr DWORD k_tracked_stages = 8;
+
 direct3d_create9_fn o_direct3d_create9 = nullptr;
 create_device_fn o_create_device = nullptr;
 reset_fn o_reset = nullptr;
@@ -35,7 +61,6 @@ draw_indexed_primitive_fn o_draw_indexed_primitive = nullptr;
 
 tw::framework::d3d9::ui_plugin_draw_fn g_ui_draw = nullptr;
 tw::framework::d3d9::draw_intercept_fn g_draw_intercept = nullptr;
-tw::framework::d3d9::draw_probe_fn g_draw_probe = nullptr;
 
 // Registration happens once, at plugin load, from the single startup thread; the vectors are
 // read-only from then on. Same shape and same reasoning as wndproc_hub's subscriber vectors: a
@@ -59,7 +84,6 @@ std::atomic<int> g_devices_created { 0 };
 // right now" without a GetTexture()/Release() pair on every single draw call. Not owning
 // references - the game owns the lifetime, and the mirror is cleared wherever that lifetime could
 // have ended underneath us (bind/unbind, and either side of a Reset).
-constexpr DWORD k_tracked_stages = 8;
 std::array<IDirect3DBaseTexture9*, k_tracked_stages> g_stage_texture {};
 
 // Set for the duration of a draw_intercept_fn call. Anything the interceptor draws re-enters the
@@ -373,12 +397,7 @@ long __stdcall hk_reset(LPDIRECT3DDEVICE9 p_device, D3DPRESENT_PARAMETERS* p_pre
 }
 
 // Whose scene the overlay pass goes into.
-enum class overlay_scene : std::uint8_t {
-    // The game's own last scene of the frame, still open: the pass runs from the EndScene that closes it.
-    game,
-    // None is open (we are at Present): the pass opens and closes one of its own.
-    own,
-};
+
 
 // The overlay's entire submission for one presented frame.
 //
@@ -604,27 +623,13 @@ bool intercept_draw(LPDIRECT3DDEVICE9 p_device)
     return handled;
 }
 
-template<typename TSubmit>
-HRESULT submit_game_draw(IDirect3DDevice9* device, TSubmit submit) noexcept
-{
-    if(device == g_bound_device && g_draw_probe != nullptr && !g_in_draw_intercept && !g_in_overlay_pass) [[unlikely]] {
-        return g_draw_probe(device, g_stage_texture[0], &submit, [](void* context) noexcept -> HRESULT {
-            return (*static_cast<TSubmit*>(context))();
-        });
-    }
-
-    return submit();
-}
-
 long __stdcall hk_draw_primitive(LPDIRECT3DDEVICE9 p_device, D3DPRIMITIVETYPE primitive_type, UINT start_vertex, UINT primitive_count)
 {
     if(intercept_draw(p_device)) {
         return D3D_OK;
     }
 
-    return submit_game_draw(p_device, [&] {
-        return o_draw_primitive(p_device, primitive_type, start_vertex, primitive_count);
-    });
+    return o_draw_primitive(p_device, primitive_type, start_vertex, primitive_count);
 }
 
 long __stdcall hk_draw_indexed_primitive(LPDIRECT3DDEVICE9 p_device,
@@ -639,10 +644,14 @@ long __stdcall hk_draw_indexed_primitive(LPDIRECT3DDEVICE9 p_device,
         return D3D_OK;
     }
 
-    return submit_game_draw(p_device, [&] {
-        return o_draw_indexed_primitive(
-            p_device, primitive_type, base_vertex_index, min_vertex_index, num_vertices, start_index, primitive_count);
-    });
+    return o_draw_indexed_primitive(
+        p_device,
+        primitive_type,
+        base_vertex_index,
+        min_vertex_index,
+        num_vertices,
+        start_index,
+        primitive_count);
 }
 
 // There is deliberately no IDirect3DDevice9::Release hook.
@@ -664,22 +673,6 @@ long __stdcall hk_draw_indexed_primitive(LPDIRECT3DDEVICE9 p_device,
 // hk_reset both run bind_device(), which unbinds the previous device before adopting a new one. The
 // only case that leaves uncovered is a game that destroys its device and never makes another, which
 // happens at process exit, where there is nothing left to tear down.
-
-// Every vtable entry this module detours - off a throwaway device in the late load, off the game's own
-// first device in the early one.
-struct resolved_entries {
-    void* create_device;
-    void* reset;
-    void* end_scene;
-    void* present;
-    // Off the device's implicit swap chain rather than the device itself, and the only entry here
-    // allowed to stay null: a device that will not hand out a swap chain still gives us every other
-    // hook, and the device-level Present covers the case the game actually uses.
-    void* swap_chain_present;
-    void* set_texture;
-    void* draw_primitive;
-    void* draw_indexed_primitive;
-};
 
 // Everything but create_device, which lives on IDirect3D9 rather than on the device.
 void read_device_entries(LPDIRECT3DDEVICE9 device, resolved_entries& out)
@@ -936,11 +929,6 @@ void attach_draw_interceptor(draw_intercept_fn fn)
 void detach_draw_interceptor()
 {
     g_draw_intercept = nullptr;
-}
-
-void attach_draw_probe(draw_probe_fn fn) noexcept
-{
-    g_draw_probe = fn;
 }
 
 void initialize() noexcept

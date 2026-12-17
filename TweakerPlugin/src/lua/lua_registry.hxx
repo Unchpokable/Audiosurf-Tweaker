@@ -15,15 +15,13 @@
 // Engine/render thread only.
 namespace tw::lua::registry
 {
-// Catalogues every .lua in `directory` - header only, nothing executed - then runs the enabled ones.
-// Two passes because the tab has to be able to list a script the user turned off, and that listing
-// comes from the file's header rather than from anything the file does when it runs.
+// Catalogues every .lua and inspects its header. Only admitted, enabled snapshots run.
 void load_all(const std::filesystem::path& directory) noexcept;
 
 // Reads the directory load_all() was given again (script-manager.md §8.9). New files are
 // appended - and run, unless scripts.cfg has them off; files that are gone are unloaded and marked
-// missing; files that came back run again if scripts.cfg says so; every header is read again. Nothing
-// already running is restarted - that is reload().
+// missing; files that came back run again if admitted and enabled. A running script stays loaded
+// unless inspection revokes its admission. Restarting a running script is reload().
 //
 // Not per-frame work: it runs when something was installed or removed, or when somebody asked.
 void rescan() noexcept;
@@ -54,15 +52,14 @@ void clear() noexcept;
 // at all - not a dormant hook, not a branch. Channels other scripts are still watching keep their
 // copies and keep working.
 //
-// Returns whether the script is enabled afterwards, which is not always what was asked: enabling can
-// fail if the file no longer parses, and a missing script cannot be enabled at all.
-bool set_enabled(int id, bool enabled) noexcept;
+// An explicit approval supplies the hash shown by the confirmation UI.
+// Returns whether the script is enabled afterwards.
+bool set_enabled(int id, bool enabled, std::string_view approved_hash = {}) noexcept;
 
 // Re-runs an enabled script from disk; on a disabled one, reads its header again and runs nothing.
 //
-// Unlike set_enabled() it persists nothing, and a script that fails here stays switched on - failed,
-// the way one that fails at startup does. Reload is what a rebuild sends: a broken build must not
-// quietly turn the script off in scripts.cfg, or the fixed build after it would not run.
+// A Lua load failure leaves an enabled script switched on so the next rebuild can retry.
+// A change that revokes admission switches the script off and persists the revocation.
 void reload(int id) noexcept;
 
 // **The order scripts run in** (Docs/Internal/script-coexistence.md §3) - ids, first to run

@@ -1,0 +1,306 @@
+local S = ...
+local C = S.C
+local ffi = require("ffi")
+local caller_owner = S.caller_owner
+
+local device_type, viewport_type, vertices_type, dword_type, matrix_type
+
+local function declare_types()
+    if device_type ~= nil then return end
+
+    -- Win32 IDirect3DDevice9 vtable. Reserved slots preserve SDK offsets without
+    -- publishing the scene, lifetime or device-management methods.
+    ffi.cdef[[
+        typedef struct IDirect3DDevice9 IDirect3DDevice9;
+        typedef struct {
+            uint32_t X, Y, Width, Height;
+            float MinZ, MaxZ;
+        } D3DVIEWPORT9;
+        typedef struct { float m[4][4]; } D3DMATRIX;
+        typedef struct {
+            float x, y, z, rhw;
+            uint32_t color;
+        } TW_D3D_DIFFUSE_VERTEX;
+        typedef struct {
+            void* reserved_before_get_transform[45];
+            int32_t (__stdcall *GetTransform)(IDirect3DDevice9*, uint32_t, D3DMATRIX*);
+            void* reserved_before_viewport[2];
+            int32_t (__stdcall *GetViewport)(IDirect3DDevice9*, D3DVIEWPORT9*);
+            void* reserved_before_render_state[9];
+            int32_t (__stdcall *GetRenderState)(IDirect3DDevice9*, uint32_t, uint32_t*);
+            void* reserved_before_sampler_state[9];
+            int32_t (__stdcall *GetSamplerState)(IDirect3DDevice9*, uint32_t, uint32_t, uint32_t*);
+            void* reserved_before_draw_up[14];
+            int32_t (__stdcall *DrawPrimitiveUP)(IDirect3DDevice9*, uint32_t, uint32_t, const void*, uint32_t);
+            void* reserved_after_draw_up[35];
+        } TW_IDirect3DDevice9Vtbl;
+        struct IDirect3DDevice9 {
+            const TW_IDirect3DDevice9Vtbl* lpVtbl;
+        };
+    ]]
+
+    device_type = ffi.typeof("IDirect3DDevice9*")
+    viewport_type = ffi.typeof("D3DVIEWPORT9[1]")
+    vertices_type = ffi.typeof("TW_D3D_DIFFUSE_VERTEX[?]")
+    dword_type = ffi.typeof("uint32_t[1]")
+    matrix_type = ffi.typeof("D3DMATRIX[1]")
+end
+
+local function uint(value, label, limit)
+    if type(value) ~= "number" or value < 0 or value > limit or value ~= math.floor(value) then
+        error(label .. " must be an integer in [0, " .. limit .. "]", 3)
+    end
+    return value
+end
+
+local constants = {
+    ZENABLE = 7, FILLMODE = 8, ZWRITEENABLE = 14, ALPHATESTENABLE = 15,
+    CULLMODE = 22, ALPHABLENDENABLE = 27, FOGENABLE = 28, STENCILENABLE = 52,
+    COLORWRITEENABLE = 168, SCISSORTESTENABLE = 174, MULTISAMPLEANTIALIAS = 161,
+    CULL_NONE = 1, FILL_WIREFRAME = 2, FILL_SOLID = 3, COLORWRITE_RGBA = 15,
+    MAGFILTER = 5, MINFILTER = 6, MIPFILTER = 7, MAXANISOTROPY = 10,
+    FILTER_POINT = 1, FILTER_LINEAR = 2, FILTER_ANISOTROPIC = 3,
+    TRIANGLELIST = 4, TRIANGLESTRIP = 5,
+    TRANSFORM_WORLD = 256, TRANSFORM_VIEW = 2, TRANSFORM_PROJECTION = 3,
+}
+
+local methods = {}
+local tokens = setmetatable({}, { __mode = "k" })
+local state_metatable = { __index = methods, __metatable = false }
+local U32 = 4294967295
+
+local jobs = setmetatable({}, { __mode = "k" })
+local job_methods = {}
+local job_metatable = { __index = job_methods, __metatable = false }
+-- Keep the FFI values in sync with framework/hlsl.hxx and lua/lua_shader.cxx.
+local profiles = { ps_3_0 = 0, vs_3_0 = 1, ps_2_0 = 2 }
+local job_states = { [0] = "pending", "ready", "failed", "cancelled" }
+local shader_access_denied = -1
+local submission_errors = {
+    [shader_access_denied] = "shader compilation requires an approved Direct3D script with shader API access",
+    [-2] = "shader source must contain 1 to 1048576 bytes",
+    [-3] = "too many live shader jobs, cancel an unused job and try again",
+    [-4] = "invalid script storage name",
+    [-5] = "all background compiler slots are busy, retry after a compile finishes",
+    [-6] = "could not start the background shader compile",
+}
+
+local function owned_job(handle, owner)
+    local job = jobs[handle]
+    if job == nil or job.owner ~= owner then
+        error("expected this script's ShaderJob", 3)
+    end
+    return job
+end
+
+function job_methods:poll()
+    local job = owned_job(self, caller_owner())
+    local diagnostics = ffi.new("const char*[1]")
+    local state = C.tw_dx_shader_poll(job.owner, job.id, diagnostics)
+    if state < 0 then error(submission_errors[shader_access_denied], 2) end
+    return job_states[state], diagnostics[0] ~= nil and ffi.string(diagnostics[0]) or nil
+end
+
+function job_methods:cancel()
+    local job = owned_job(self, caller_owner())
+    return C.tw_dx_shader_cancel(job.owner, job.id) ~= 0
+end
+
+local function submit(owner, source, options, from_file)
+    if type(source) ~= "string" then error("expected a shader source or storage name", 3) end
+    local profile
+    if type(options) == "table" then
+        profile = profiles[options.profile]
+    end
+    if profile == nil then
+        error("options.profile must be ps_3_0, vs_3_0 or ps_2_0", 3)
+    end
+    local id = C.tw_dx_compile_shader(owner, source, #source, profile, from_file)
+    if id < 0 then return nil, submission_errors[id] end
+
+    local handle = setmetatable({}, job_metatable)
+    jobs[handle] = { owner = owner, id = id, lifetime = ffi.gc(ffi.new("int[1]", id), function(value)
+        C.tw_dx_shader_discard(value[0])
+    end) }
+    return handle
+end
+
+local function compile_shader(source, options)
+    return submit(caller_owner(), source, options, 0)
+end
+
+local function compile_shader_file(name, options)
+    return submit(caller_owner(), name, options, 1)
+end
+
+function methods:shader(job)
+    return C.tw_dx_shader(tokens[self] or 0, owned_job(job, caller_owner()).id)
+end
+
+function methods:shader_constants(stage, first, values)
+    local vertex
+    if stage == "vertex" then
+        vertex = 1
+    elseif stage == "pixel" then
+        vertex = 0
+    else
+        error("stage must be vertex or pixel", 2)
+    end
+    first = uint(first, "first register", 255)
+    local count = type(values) == "table" and #values or 0
+    if count == 0 or count % 4 ~= 0 or first + count / 4 > 256 then
+        error("values must contain complete float4 registers within the D3D9 register range", 2)
+    end
+
+    local data = ffi.new("float[?]", count)
+    for i = 1, count do
+        local value = values[i]
+        if type(value) ~= "number" or value ~= value or math.abs(value) > 3.402823466e38 then
+            error("values must be finite float32 numbers", 2)
+        end
+        data[i - 1] = value
+    end
+    return C.tw_dx_shader_constants(tokens[self] or 0, vertex, first, data, count / 4)
+end
+
+function methods:render_state(state, value)
+    return C.tw_dx_render_state(tokens[self] or 0, uint(state, "state", U32), uint(value, "value", U32))
+end
+
+function methods:sampler_state(sampler, state, value)
+    return C.tw_dx_sampler_state(tokens[self] or 0, uint(sampler, "sampler", 15),
+        uint(state, "state", U32), uint(value, "value", U32))
+end
+
+function methods:max_anisotropy()
+    return C.tw_dx_max_anisotropy(tokens[self] or 0)
+end
+
+function methods:diffuse()
+    return C.tw_dx_diffuse(tokens[self] or 0)
+end
+
+function methods:draw_primitive_up(primitive, count, vertices)
+    uint(count, "primitive count", U32)
+    local required
+    if primitive == constants.TRIANGLELIST then
+        required = count * 3
+    elseif primitive == constants.TRIANGLESTRIP then
+        required = count + 2
+    else
+        error("draw_primitive_up expects TRIANGLELIST or TRIANGLESTRIP", 2)
+    end
+
+    if not ffi.istype(vertices_type, vertices) or ffi.sizeof(vertices) < required * ffi.sizeof("TW_D3D_DIFFUSE_VERTEX") then
+        error("draw_primitive_up expects a vertex array large enough for the draw", 2)
+    end
+
+    return C.tw_dx_draw_up(tokens[self] or 0, primitive, count, vertices)
+end
+
+local function on_frame(fn)
+    local owner = caller_owner()
+    if C.tw_dx_access(owner) == 0 then
+        error("tw.dx.on_frame requires an approved Direct3D script", 2)
+    end
+    S.enlist_dx(owner, fn)
+end
+
+local objects = setmetatable({}, { __mode = "k" })
+local object_methods = {}
+local object_metatable = { __index = object_methods, __metatable = false }
+
+function object_methods:on_draw(fn)
+    local owner = caller_owner()
+    local object = objects[self]
+    if not object or object.owner ~= owner or C.tw_dx_object_access(owner) == 0 then
+        error("on_draw requires this script's approved Direct3D object handle", 2)
+    end
+    S.enlist_dx_draw(owner, object.group, object.name, object.index, fn)
+end
+
+local function object3d_ch(group, name_or_index)
+    local owner = caller_owner()
+    if C.tw_dx_object_access(owner) == 0 then
+        error("tw.dx.object3d_ch requires an approved Direct3D script with object API access", 2)
+    end
+    if type(group) ~= "string" or group == "" or group:find("\0", 1, true) then
+        error("object3d_ch expects a non-empty group name", 2)
+    end
+    local object = { owner = owner, group = group }
+    if type(name_or_index) == "string" then
+        if name_or_index == "" or name_or_index:find("\0", 1, true) then
+            error("object3d_ch expects a non-empty channel name", 2)
+        end
+        object.name = name_or_index
+        object.index = -1
+    else
+        object.index = uint(name_or_index, "channel index", 2147483647)
+    end
+    local handle = setmetatable({}, object_metatable)
+    objects[handle] = object
+    return handle
+end
+
+local function viewport()
+    return viewport_type()
+end
+
+local function dword()
+    return dword_type()
+end
+
+local function matrix()
+    return matrix_type()
+end
+
+local function vertices(count)
+    return vertices_type(uint(count, "vertex count", U32))
+end
+
+-- Each script gets its own facade. The original tw stays available to the
+-- shared prelude and to ordinary scripts.
+function S.make_dx_tw()
+    declare_types()
+    local values = {}
+    for key, value in pairs(constants) do values[key] = value end
+    return setmetatable({
+        dx = {
+            on_frame = on_frame,
+            object3d_ch = object3d_ch,
+            compile_shader = compile_shader,
+            compile_shader_file = compile_shader_file,
+            structs = { viewport = viewport, vertices = vertices, dword = dword, matrix = matrix },
+            constants = values,
+        },
+    }, { __index = S.tw, __metatable = false })
+end
+
+function S.dx_device(pointer)
+    return ffi.cast(device_type, pointer)
+end
+
+function S.call_dx(fn, device)
+    local token = C.tw_dx_begin()
+    if token == 0 then return end
+
+    local state = setmetatable({}, state_metatable)
+    tokens[state] = token
+    fn(device, state)
+end
+
+S.handle_types.StateStack = methods
+S.handle_types.Object3DChannel = object_methods
+S.handle_types.ShaderJob = job_methods
+S.constructors["dx.object3d_ch"] = "Object3DChannel"
+S.constructors["dx.compile_shader"] = "ShaderJob"
+S.constructors["dx.compile_shader_file"] = "ShaderJob"
+S.api_param_types = {
+    ["tw.dx.on_frame"] = { fn = "fun(device: any, state: tw.StateStack)" },
+    ["tw.dx.object3d_ch"] = { group = "string", name_or_index = "string|integer" },
+    ["tw.dx.compile_shader"] = { source = "string", options = "{ profile: 'ps_3_0'|'vs_3_0'|'ps_2_0' }" },
+    ["tw.dx.compile_shader_file"] = { name = "string", options = "{ profile: 'ps_3_0'|'vs_3_0'|'ps_2_0' }" },
+    ["Object3DChannel:on_draw"] = { fn = "fun(device: any, state: tw.StateStack)" },
+    ["StateStack:shader"] = { job = "tw.ShaderJob" },
+    ["StateStack:shader_constants"] = { stage = "'vertex'|'pixel'", first = "integer", values = "number[]" },
+}

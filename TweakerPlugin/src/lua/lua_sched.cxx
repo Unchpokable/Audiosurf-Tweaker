@@ -8,10 +8,12 @@
 #include "engine/engine_state.hxx"
 
 #include "lua/api/api_hooks.hxx"
+#include "lua/lua_d3d.hxx"
 #include "lua/lua_diag.hxx"
 #include "lua/lua_log.hxx"
 #include "lua/lua_registry.hxx"
 #include "lua/lua_script.hxx"
+#include "lua/lua_shader.hxx"
 #include "lua/lua_storage.hxx"
 #include "lua/lua_tabs.hxx"
 #include "lua/lua_vm.hxx"
@@ -21,6 +23,21 @@
 namespace
 {
 using tw::lua::callback;
+
+// A dispatcher - the prelude function, not any script's handler - failed. Per dispatcher, so a bug in
+// one does not silence the others. Cleared by rearm() when the set of running scripts changes.
+enum dispatcher : int {
+    d_frame,
+    d_tick,
+    d_post_tick,
+    d_call,
+    d_state,
+    d_graph,
+    d_ui,
+    d_dx_frame,
+    d_dx_draw,
+    d_count,
+};
 
 // The error budget: this many errors (the size of script_health::error_frames) inside this many
 // engine frames suspends a script. 300 frames is five seconds at 60 Hz - long enough that a script
@@ -37,18 +54,10 @@ constexpr int k_hard_frames = 120;
 // hard limit's 120 frames measure a sustained cost rather than the average catching up.
 constexpr float k_average_weight = 1.f / 16.f;
 
-// A dispatcher - the prelude function, not any script's handler - failed. Per dispatcher, so a bug in
-// one does not silence the others. Cleared by rearm() when the set of running scripts changes.
-enum dispatcher : int {
-    d_frame,
-    d_tick,
-    d_post_tick,
-    d_call,
-    d_state,
-    d_graph,
-    d_ui,
-    d_count,
-};
+// The clock under enter()/leave(). A stack rather than one slot, because nothing forbids a callback
+// from causing another one - it does not happen today, and when it does the inner call should not
+// corrupt the outer one's measurement. Deeper than this is not measured at all rather than wrongly.
+constexpr int k_max_depth = 8;
 
 std::array<bool, d_count> g_broken {};
 
@@ -63,10 +72,6 @@ std::uint32_t g_seen_graph_revision = 0;
 std::uint32_t g_draw_frames = 0;
 std::uint32_t g_frame = 0;
 
-// The clock under enter()/leave(). A stack rather than one slot, because nothing forbids a callback
-// from causing another one - it does not happen today, and when it does the inner call should not
-// corrupt the outer one's measurement. Deeper than this is not measured at all rather than wrongly.
-constexpr int k_max_depth = 8;
 std::array<std::int64_t, k_max_depth> g_started {};
 // Whose callback each level is: what tw.hud.* drawing is attributed to (lua_hud_space).
 std::array<int, k_max_depth> g_owners {};
@@ -348,6 +353,10 @@ void post_tick_frame() noexcept
 
 bool dispatch_call(int subscription_id) noexcept
 {
+    if(tw::lua::d3d::dispatching()) [[unlikely]] {
+        return true;
+    }
+
     lua_State* const lua = tw::lua::vm::state();
     if(lua == nullptr || g_broken[d_call]) [[unlikely]] {
         return true;
@@ -380,6 +389,31 @@ bool dispatch_call(int subscription_id) noexcept
 
     lua_settop(lua, base);
     return proceed;
+}
+
+bool dispatch_dx_frame(IDirect3DDevice9* device) noexcept
+{
+    if(g_depth != 0 || tw::lua::vm::loading_owner() >= 0 || !tw::engine::state::ready()) {
+        return false;
+    }
+
+    run_export(tw::lua::vm::fn::dispatch_dx_frame, &g_broken[d_dx_frame], "tw.dx.on_frame", [device](lua_State* lua) {
+        lua_pushlightuserdata(lua, device);
+        return 1;
+    });
+    return true;
+}
+
+void dispatch_dx_draw(int subscription_id, IDirect3DDevice9* device) noexcept
+{
+    if(g_depth != 0 || tw::lua::vm::loading_owner() >= 0 || !tw::engine::state::ready()) {
+        return;
+    }
+    run_export(tw::lua::vm::fn::dispatch_dx_draw, &g_broken[d_dx_draw], "tw.dx.object3d_ch:on_draw", [=](lua_State* lua) {
+        lua_pushinteger(lua, subscription_id);
+        lua_pushlightuserdata(lua, device);
+        return 2;
+    });
 }
 
 bool enter(int owner, int kind) noexcept
@@ -481,6 +515,7 @@ void unload(int owner) noexcept
     });
 
     tw::lua::api::unsubscribe_owner(owner);
+    tw::lua::shader::drop_owner(owner);
 
     // What is left hooked once this script's subscriptions are gone - all of it other scripts'. Printed so that
     // "every script off, channels still hooked" is something the player's own log shows.

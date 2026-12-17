@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 
@@ -15,8 +16,7 @@ namespace TweakerLuaLinker.Api
     /// TweakerLuaLinker.Tests regenerates it and fails when the committed copy is stale. twllink --new puts
     /// a copy into every new project.
     ///
-    /// No parameter types: the reference does not state them in a form worth parsing, and a wrong type
-    /// in a definition file is worse than none - the editor would flag correct code.
+    /// Parameter types are optional metadata from the prelude.
     /// </summary>
     internal static class DefinitionWriter
     {
@@ -48,6 +48,7 @@ namespace TweakerLuaLinker.Api
                     var entries = ForType(type, receiver != null ? Docs(docs, receiver + ":" + method) : []);
                     w.Append('\n');
                     Describe(w, entries);
+                    WriteParamTypes(w, entry);
                     if (entry.Returns != null)
                         w.Append("---@return tw.").Append(entry.Returns).Append('\n');
                     w.Append("function ").Append(type).Append(':').Append(method).Append('(').Append(Params(entry)).Append(") end\n");
@@ -74,12 +75,14 @@ namespace TweakerLuaLinker.Api
                 {
                     // A table of values (tw.hud.corners): written out, so its fields complete too.
                     Describe(w, entries);
-                    var fields = api.Fields(key).OrderBy(f => f, StringComparer.Ordinal).Select(f => $"{f} = 0");
+                    var fields = api.Fields(key).OrderBy(f => f, StringComparer.Ordinal).Select(field =>
+                        $"{field} = {api.Globals[key + "." + field].Value?.ToString(CultureInfo.InvariantCulture) ?? "0"}");
                     w.Append(key).Append(" = { ").Append(string.Join(", ", fields)).Append(" }\n");
                 }
                 else if (entry.IsFunction)
                 {
                     Describe(w, entries);
+                    WriteParamTypes(w, entry);
                     if (entry.Returns != null)
                         w.Append("---@return tw.").Append(entry.Returns).Append('\n');
                     w.Append("function ").Append(key).Append('(').Append(Params(entry)).Append(") end\n");
@@ -142,6 +145,18 @@ namespace TweakerLuaLinker.Api
             if (entry.Vararg)
                 names.Add("...");
             return string.Join(", ", names);
+        }
+
+        private static void WriteParamTypes(StringBuilder w, ApiEntry entry)
+        {
+            if (entry.ParamTypes == null)
+                return;
+
+            foreach (var name in entry.Params ?? [])
+            {
+                if (entry.ParamTypes.TryGetValue(name, out var type))
+                    w.Append("---@param ").Append(name).Append(' ').Append(type).Append('\n');
+            }
         }
 
         /// <summary>

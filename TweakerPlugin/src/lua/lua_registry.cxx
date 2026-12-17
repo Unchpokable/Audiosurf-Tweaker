@@ -14,6 +14,12 @@
 
 namespace
 {
+namespace config = tw::lua::config;
+
+using script_source = std::optional<std::string>;
+
+enum class admission { allow, reject, revoke };
+
 // Owning pointers, not the scripts themselves: rescan() appends, and an append that reallocates would
 // move every script out from under whoever holds a script* (see the header). The pointers move; the
 // scripts do not. Reading through one is the same load as reading through a raw pointer.
@@ -51,15 +57,13 @@ std::vector<std::filesystem::path> list_files(const std::filesystem::path& direc
     return files;
 }
 
-// A record for one file: its header, and whether scripts.cfg has it on. Nothing is run.
+// A record for one file. Inspection and execution follow the run order.
 std::unique_ptr<tw::lua::script> catalogue(const std::filesystem::path& path, int id) noexcept
 {
     auto entry = std::make_unique<tw::lua::script>();
     entry->id = id;
     entry->path = path;
     entry->file = tw::plugin::paths::to_utf8(path.filename());
-    tw::lua::read_header(*entry);
-    entry->enabled = tw::lua::config::enabled(entry->file);
 
     return entry;
 }
@@ -87,7 +91,7 @@ void load_map(tw::lua::script& script) noexcept
 
 // Runs one script's file from disk, from a clean slate. The body's failure is the script's own - a
 // `failed` flag and a record in its diagnostics - never the layer's.
-bool run(tw::lua::script& script) noexcept
+bool run(tw::lua::script& script, const script_source& source) noexcept
 {
     tw::lua::reset_health(script);
     tw::lua::diag::clear(script.id);
@@ -105,7 +109,11 @@ bool run(tw::lua::script& script) noexcept
     }
 
     std::string error;
-    if(tw::lua::vm::run_file(script.path, script.id, error)) {
+    if(!source) {
+        error = "Cannot read the script file.";
+    }
+    else if(tw::lua::vm::run_source(script.path, *source, script.id,
+                script.requires_direct3d() && script.api >= tw::lua::k_direct3d_frame_api, error)) {
         script.failed = false;
         script.error.clear();
         return true;
@@ -124,9 +132,9 @@ bool run(tw::lua::script& script) noexcept
 //
 // `verb` is what the script log calls it - loaded, switched on, reloaded. The error itself is already there, in
 // full, from lua_diag; this line says what became of the script.
-bool launch(tw::lua::script& script, std::string_view verb) noexcept
+bool launch(tw::lua::script& script, const script_source& source, std::string_view verb) noexcept
 {
-    if(run(script)) {
+    if(run(script, source)) {
         tw::lua::log::event(script.id, verb);
         return true;
     }
@@ -145,6 +153,133 @@ void stop(tw::lua::script& script) noexcept
     script.error.clear();
     tw::lua::reset_health(script);
     tw::lua::diag::clear(script.id);
+}
+
+bool persist_config()
+{
+    if(!tw::lua::config::save()) {
+        return false;
+    }
+
+    for(const auto& script : g_scripts) {
+        script->disable_unsaved = false;
+    }
+    return true;
+}
+
+void revoke(tw::lua::script& script)
+{
+    if(script.enabled || script.failed) {
+        stop(script);
+    }
+    script.enabled = false;
+
+    if(config::enabled(script.file) || config::approval(script.file)) {
+        config::set_enabled(script.file, false);
+        script.disable_unsaved = !persist_config();
+        if(!script.admission_message.empty()) {
+            tw::lua::log::event(script.id, script.admission_message);
+        }
+    }
+    else if(script.disable_unsaved) {
+        script.disable_unsaved = !persist_config();
+    }
+}
+
+std::string check_capability(tw::lua::script& script, const std::string& hash)
+{
+    if(!script.requirement_error.empty() || !script.dangerous()) {
+        return script.requirement_error;
+    }
+    if(script.api < tw::lua::k_direct3d_admission_api) {
+        return std::format("@requires {} needs @api {} or higher.", tw::lua::k_direct3d_requirement, tw::lua::k_direct3d_admission_api);
+    }
+    if(script.api > tw::lua::vm::api_version()) {
+        return std::format("Needs scripting API {}. This Tweaker has API {}. Update the Tweaker to run it.",
+            script.api, tw::lua::vm::api_version());
+    }
+    if(hash.empty()) {
+        return "Cannot calculate the script's SHA-256.";
+    }
+
+    script.approval_candidate = hash;
+    return {};
+}
+
+// Reads the exact bytes that launch() will receive and updates the metadata shown in Scripts.
+admission check_admission(tw::lua::script& script, script_source& source, std::string_view offered_hash)
+{
+    const auto saved = config::approval(script.file);
+    script.approval_candidate.clear();
+
+    std::string bytes;
+    if(!tw::lua::read_source(script.path, bytes)) {
+        const bool restricted = saved || script.dangerous() || !offered_hash.empty();
+        source.reset();
+        tw::lua::read_header(script, {});
+        script.admission_message = "Cannot read the script file.";
+        // For an ordinary script, launch reports the read error as a normal load failure.
+        return restricted ? admission::revoke : admission::allow;
+    }
+
+    source = std::move(bytes);
+    tw::lua::read_header(script, *source);
+    const std::string hash = (saved || script.dangerous()) ? tw::lua::sha256(*source) : std::string {};
+    std::string problem = check_capability(script, hash);
+
+    const bool may_require_approval = script.dangerous() || !script.requirement_error.empty();
+    if(saved && (!may_require_approval || *saved != hash || hash.empty() || !config::enabled(script.file))) {
+        script.admission_message = "The approved script changed. It was switched off.";
+        return admission::revoke;
+    }
+
+    if(!problem.empty()) {
+        script.admission_message = std::move(problem);
+        return admission::reject;
+    }
+
+    if(!offered_hash.empty() && offered_hash != script.approval_candidate) {
+        script.admission_message = "The file changed during confirmation. Review it and try again.";
+        return admission::revoke;
+    }
+
+    if(script.dangerous() && !saved && offered_hash.empty()) {
+        // Keep the reason we already showed when revoking approval on an earlier rescan.
+        if(script.admission_message.empty() || config::enabled(script.file)) {
+            script.admission_message = "Direct3D 9 access requires approval for this version of the script.";
+        }
+        return admission::revoke;
+    }
+
+    script.admission_message.clear();
+    return admission::allow;
+}
+
+bool admit(tw::lua::script& script, script_source& source, std::string_view offered_hash = {})
+{
+    switch(check_admission(script, source, offered_hash)) {
+    case admission::allow:
+        return true;
+    case admission::revoke:
+        revoke(script);
+        return false;
+    case admission::reject:
+        if(script.enabled || script.failed) {
+            stop(script);
+        }
+        script.enabled = false;
+        return false;
+    }
+    return false;
+}
+
+void start_if_enabled(tw::lua::script& script)
+{
+    script_source source;
+    if(admit(script, source) && tw::lua::config::enabled(script.file)) {
+        script.enabled = true;
+        (void)launch(script, source, "loaded");
+    }
 }
 
 // "puzzlepro_hud.lua, particles.lua" - the run order, for the script log.
@@ -213,7 +348,9 @@ void apply(std::vector<int> order) noexcept
         names.push_back(g_scripts[static_cast<std::size_t>(id)]->file);
     }
     tw::lua::config::set_order(std::move(names));
-    tw::lua::config::save();
+    if(!persist_config()) {
+        tw::lua::diag::report(-1, tw::lua::diag::level::warn, "scripts.cfg", "Could not save the script order.");
+    }
 
     tw::lua::sched::reorder();
     tw::lua::registry::changed();
@@ -234,10 +371,16 @@ void load_all(const std::filesystem::path& directory) noexcept
     g_scripts.clear();
     g_scripts.reserve(files.size());
 
+    std::vector<std::string> names;
+    names.reserve(files.size());
     for(const std::filesystem::path& path : files) {
         g_scripts.push_back(catalogue(path, static_cast<int>(g_scripts.size())));
+        names.push_back(g_scripts.back()->file);
     }
 
+    if(!tw::lua::config::revoke_absent(names)) {
+        tw::lua::diag::report(-1, tw::lua::diag::level::warn, "scripts.cfg", "Could not save approval revocations for missing scripts.");
+    }
     initial_order();
 
     tw::lua::log::write(-1, "script", {}, std::format("{} script(s) in Scripts, run order: {}", g_scripts.size(), order_text()));
@@ -246,14 +389,14 @@ void load_all(const std::filesystem::path& directory) noexcept
     // out in the order everything else will run in.
     for(const int id : g_order) {
         const std::unique_ptr<script>& entry = g_scripts[static_cast<std::size_t>(id)];
+        start_if_enabled(*entry);
         if(!entry->enabled) {
             TW_LOG_INFO("lua: {} is disabled - not loading", entry->file);
-            tw::lua::log::event(entry->id, "switched off in scripts.cfg - not loaded");
-            continue;
+            tw::lua::log::event(entry->id, entry->admission_message.empty()
+                    ? std::string_view { "switched off in scripts.cfg - not loaded" }
+                    : std::string_view { entry->admission_message });
         }
-
-        // A script that fails here stays switched on, so that the next toggle or reload retries it.
-        if(launch(*entry, "loaded")) {
+        else if(!entry->failed) {
             TW_LOG_INFO("lua: loaded {}", entry->file);
         }
     }
@@ -276,6 +419,10 @@ void rescan() noexcept
         names.push_back(tw::plugin::paths::to_utf8(path.filename()));
     }
 
+    if(tw::lua::config::has_unsaved_changes() && !persist_config()) {
+        tw::lua::diag::report(-1, tw::lua::diag::level::warn, "scripts.cfg", "Could not save pending script settings.");
+    }
+
     // A dispatcher that failed on its own stays off until the set of running scripts changes, and this
     // may well change it - see set_enabled().
     tw::lua::sched::rearm();
@@ -294,6 +441,11 @@ void rescan() noexcept
                 stop(entry);
                 entry.enabled = false;
                 entry.missing = true;
+                entry.approval_candidate.clear();
+                if(tw::lua::config::approval(entry.file)) {
+                    entry.admission_message = "The approved script is missing. Its approval was cleared.";
+                    revoke(entry);
+                }
                 ++gone;
                 TW_LOG_INFO("lua: {} is gone from Scripts - unloaded", entry.file);
                 tw::lua::log::event(entry.id, "gone from Scripts - unloaded");
@@ -301,17 +453,17 @@ void rescan() noexcept
             continue;
         }
 
-        read_header(entry);
-
         if(entry.missing) {
             entry.missing = false;
-            entry.enabled = tw::lua::config::enabled(entry.file);
             ++back;
+            start_if_enabled(entry);
             TW_LOG_INFO("lua: {} is back in Scripts{}", entry.file, entry.enabled ? "" : " - disabled, not loading");
             tw::lua::log::event(entry.id, entry.enabled ? "back in Scripts" : "back in Scripts - switched off, not loaded");
-            if(entry.enabled) {
-                (void)launch(entry, "loaded");
-            }
+        }
+        else {
+            script_source source;
+            // Refresh admission and revoke stale approval here. Rescan never relaunches an existing file.
+            (void)admit(entry, source);
         }
     }
 
@@ -331,11 +483,9 @@ void rescan() noexcept
         index_places();
 
         ++added;
+        start_if_enabled(entry);
         TW_LOG_INFO("lua: {} is new in Scripts{}", entry.file, entry.enabled ? "" : " - disabled, not loading");
         tw::lua::log::event(entry.id, entry.enabled ? "new in Scripts" : "new in Scripts - switched off, not loaded");
-        if(entry.enabled) {
-            (void)launch(entry, "loaded");
-        }
     }
 
     TW_LOG_INFO("lua: rescan - {} new, {} gone, {} back, {} script(s) in all", added, gone, back, g_scripts.size());
@@ -391,15 +541,11 @@ int loaded_count() noexcept
     return loaded;
 }
 
-bool set_enabled(int id, bool enabled) noexcept
+bool set_enabled(int id, bool enabled, std::string_view approved_hash) noexcept
 {
     script* const entry = find(id);
     if(entry == nullptr || entry->missing || tw::lua::vm::state() == nullptr) {
         return false;
-    }
-
-    if(entry->enabled == enabled && !entry->failed) {
-        return entry->enabled;
     }
 
     // A dispatcher that failed on its own (a prelude bug, not a script's) stays off until something
@@ -408,11 +554,11 @@ bool set_enabled(int id, bool enabled) noexcept
     tw::lua::sched::rearm();
 
     if(!enabled) {
-        stop(*entry);
-        entry->enabled = false;
-
-        tw::lua::config::set_enabled(entry->file, false);
-        tw::lua::config::save();
+        entry->admission_message = entry->dangerous() ? "Direct3D 9 access requires approval for this version of the script." : "";
+        revoke(*entry);
+        if(entry->disable_unsaved) {
+            tw::lua::log::event(entry->id, k_disable_unsaved_message);
+        }
         changed();
 
         TW_LOG_INFO("lua: disabled {}", entry->file);
@@ -421,10 +567,22 @@ bool set_enabled(int id, bool enabled) noexcept
         return false;
     }
 
+    script_source source;
+    if(!admit(*entry, source, approved_hash)) {
+        tw::lua::log::flush();
+        changed();
+        return false;
+    }
+
+    if(entry->enabled && !entry->failed) {
+        changed();
+        return true;
+    }
+
     // Enabling is a fresh run from disk, not the resumption of anything - see the header. Unload
     // first anyway: a failed load can have registered handlers before it threw.
     tw::lua::sched::unload(entry->id);
-    read_header(*entry);
+    entry->admission_message.clear();
 
     // Enabled before the body runs, not after: the body's own registrations are attributed to it,
     // and the scheduler only runs callbacks of scripts that are switched on.
@@ -432,15 +590,26 @@ bool set_enabled(int id, bool enabled) noexcept
 
     // A toggle that did not take springs back - the user asked for "on" and did not get it, and
     // scripts.cfg keeps whatever it said before.
-    if(!launch(*entry, "switched on")) {
+    if(!launch(*entry, source, "switched on")) {
         entry->enabled = false;
         tw::lua::log::flush();
         changed();
         return false;
     }
 
-    tw::lua::config::set_enabled(entry->file, true);
-    tw::lua::config::save();
+    tw::lua::config::set_enabled(entry->file, true, entry->approval_candidate);
+    if(!persist_config()) {
+        if(entry->dangerous()) {
+            entry->admission_message = "Could not save script approval in scripts.cfg.";
+            revoke(*entry);
+        }
+        else {
+            tw::lua::diag::report(entry->id, tw::lua::diag::level::warn, "scripts.cfg", "Could not save the enabled state.");
+        }
+        tw::lua::log::flush();
+        changed();
+        return entry->enabled;
+    }
     tw::lua::log::flush();
     changed();
 
@@ -455,9 +624,15 @@ void reload(int id) noexcept
         return;
     }
 
+    script_source source;
+    if(!admit(*entry, source)) {
+        tw::lua::log::flush();
+        changed();
+        return;
+    }
+
     // Off stays off: a fresh header for the tab, nothing run.
     if(!entry->enabled) {
-        read_header(*entry);
         tw::lua::log::event(entry->id, "reload: switched off - header read again, nothing run");
         tw::lua::log::flush();
         changed();
@@ -466,9 +641,7 @@ void reload(int id) noexcept
 
     tw::lua::sched::rearm();
     stop(*entry);
-    read_header(*entry);
-
-    if(launch(*entry, "reloaded")) {
+    if(launch(*entry, source, "reloaded")) {
         TW_LOG_INFO("lua: reloaded {}", entry->file);
     }
     else {

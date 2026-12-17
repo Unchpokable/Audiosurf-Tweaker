@@ -1,5 +1,5 @@
 ---@meta
--- The Audiosurf Tweaker scripting API (tw.*), for Lua Language Server. API 4.
+-- The Audiosurf Tweaker scripting API (tw.*), for Lua Language Server. API 9.
 --
 -- Generated from Docs/scripting/api.json and Docs/scripting/api-reference.md; do not edit.
 -- In a project made by `twllink --new` this is already wired up (.luarc.json). Elsewhere, add the
@@ -417,6 +417,19 @@ function MuteHandle:on() end
 ---`mute:set(bool)`
 function MuteHandle:set(on) end
 
+---@class tw.Object3DChannel
+local Object3DChannel = {}
+
+---Registers `fn(device, state)` during script load or in `tw.on_ready`. The callback runs at the first
+---call to the supported geometry renderer in each execution of the object. Its settings apply to that
+---object's geometry drawn through `ObjectData::StreamVertexData`, including subclasses that call the
+---same method. The renderer can still cull geometry after the callback. A separate pass such as a
+---reflection or a preview can invoke the same object again.
+---
+---`object:on_draw(fn)`
+---@param fn fun(device: any, state: tw.StateStack)
+function Object3DChannel:on_draw(fn) end
+
 ---@class tw.ParagraphHandle
 local ParagraphHandle = {}
 
@@ -459,6 +472,88 @@ local SeparatorHandle = {}
 ---`control:show(on)` → control
 ---@return tw.SeparatorHandle
 function SeparatorHandle:show(on) end
+
+---@class tw.ShaderJob
+local ShaderJob = {}
+
+---API 9. Discards an in-flight job or a compiled shader. Returns true if the job was still held. An
+---active compiler call can finish in the background and keeps occupying a compiler slot until it
+---exits. Keep the job handle while using it. The plugin releases jobs whose handles are collected and
+---clears a script's outstanding jobs when it unloads.
+---
+---`job:cancel()` → boolean
+function ShaderJob:cancel() end
+
+---API 9. Checks the job without waiting. Status is `"pending"`, `"ready"`, `"failed"` or
+---`"cancelled"`. Diagnostics are a string if the compiler reported an error or warning, or `nil`.
+---`"ready"` means bytecode is available. Pass the same job to `state:shader(job)` to use it.
+---
+---`job:poll()` → status, diagnostics
+function ShaderJob:poll() end
+
+---@class tw.StateStack
+local StateStack = {}
+
+---Temporarily switches to fixed-function rendering for pretransformed diffuse vertices. It saves the
+---shader bindings, vertex declaration and touched texture-stage state. Returns 0 on success.
+---
+---`state:diffuse()`
+function StateStack:diffuse() end
+
+---Draws a triangle list or strip from a `tw.dx.structs.vertices` array after `state:diffuse()`.
+---`count` is the number of primitives. Returns a signed HRESULT and restores stream 0.
+---
+---`state:draw_primitive_up(primitive, count, vertices)`
+function StateStack:draw_primitive_up(primitive, count, vertices) end
+
+---API 8. Returns the device's maximum anisotropy for 2D texture minification. Returns 1 if anisotropic
+---minification is unavailable, or 0 if the StateStack has expired. Use it to cap a value for
+---`MAXANISOTROPY`.
+---
+---`state:max_anisotropy()`
+function StateStack:max_anisotropy() end
+
+---Temporarily changes one render state or a sampler state on pixel sampler 0–15. In `tw.dx.on_frame`
+---the change takes effect immediately and the StateStack restores saved values before the next
+---callback, including on a Lua error. In `object:on_draw` success means the request was queued for the
+---object's draw. These methods return a signed HRESULT and return a negative value after the
+---StateStack has expired.
+---
+---`state:render_state(state, value)`
+function StateStack:render_state(state, value) end
+
+---Temporarily changes one render state or a sampler state on pixel sampler 0–15. In `tw.dx.on_frame`
+---the change takes effect immediately and the StateStack restores saved values before the next
+---callback, including on a Lua error. In `object:on_draw` success means the request was queued for the
+---object's draw. These methods return a signed HRESULT and return a negative value after the
+---StateStack has expired.
+---
+---`state:sampler_state(sampler, state, value)`
+function StateStack:sampler_state(sampler, state, value) end
+
+---API 9. Binds the job's pixel or vertex shader for the current callback or object draw. The first
+---call for each device creates the actual D3D9 shader on the render thread. A negative HRESULT means
+---the shader is unavailable or the device rejected it. In `object:on_draw`, success queues the shader
+---change to apply after the callback returns successfully. That draw holds its own shader reference
+---until it finishes, even if the job is cancelled after queuing the binding.
+---
+---`state:shader(job)` → HRESULT
+---@param job tw.ShaderJob
+function StateStack:shader(job) end
+
+---API 9. Temporarily writes one or more successive float4 registers to `"vertex"` or `"pixel"`,
+---starting at register `first` (0 for `c0`). Pass a flat Lua array of four finite numbers per
+---register. The script assigns register numbers in its HLSL. StateStack restores saved registers and
+---shader bindings after the callback or the object's draw. Available registers depend on device caps.
+---A request outside that range returns a negative HRESULT. An object callback's constants apply to the
+---stage for which that callback also queues a shader. The last successful subscriber for each stage
+---supplies both its binding and its constants.
+---
+---`state:shader_constants(stage, first, values)` → HRESULT
+---@param stage 'vertex'|'pixel'
+---@param first integer
+---@param values number[]
+function StateStack:shader_constants(stage, first, values) end
 
 ---@class tw.TabHandle
 local TabHandle = {}
@@ -634,14 +729,15 @@ tw = {}
 ---`tw.alpha(colour, a)` → colour
 function tw.alpha(colour, a) end
 
----The version of this API: `4` today (API 4 added
----[`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed) and
----[`tw.hud.gradient_polyline`](#twhudgradient_polylinexs-ys-colours-thickness-closed), API 3 [menu
----tabs](#menu-tabs) and [storage](#storage)), raised whenever a name is added (names are never taken
----away). A script can use it to adapt to an older Tweaker. A script built with `twllink` also records
----the version it was written against in its header (`-- @api`), and a Tweaker older than that refuses
----to run it rather than let it fail on a missing name — see [Projects § Checks at build
----time](authoring.md#checks-at-build-time).
+---The current version is `9`. API 9 adds HLSL jobs and shader bindings. API 8 adds mip filtering,
+---anisotropy limits and ImportObject draw channels. API 7 adds individual object draw callbacks. API 6
+---adds [`tw.dx`](#twdx). API 5 adds approval for scripts that declare `@requires direct3d`. API 4
+---added [`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed) and
+---[`tw.hud.gradient_polyline`](#twhudgradient_polylinexs-ys-colours-thickness-closed). API 3 added
+---[menu tabs](#menu-tabs) and [storage](#storage). A script can use it to adapt to an older Tweaker. A
+---script built with `twllink` also records the version it was written against in its header (`--
+---@api`), and a Tweaker older than that refuses to run it rather than let it fail on a missing name —
+---see [Projects § Checks at build time](authoring.md#checks-at-build-time).
 ---
 ---`tw.api_version` → number
 ---@type number
@@ -693,6 +789,13 @@ tw.draw_frame_count = 0
 ---
 ---`tw.dt()` → number
 function tw.dt() end
+
+---Available to approved scripts with `@api 6` or later and `@requires direct3d`. The device pointer is
+---borrowed for one callback. Copy any values you need later and keep the pointer within the callback.
+---
+---`tw.dx`
+---@class tw.dx
+tw.dx = {}
 
 ---One of the bundled easing curves evaluated at `t`. `t` is clamped to `0..1` and the result is in
 ---`0..1`. A pure function: your script keeps the progress, this shapes it.
@@ -893,6 +996,79 @@ function tw.vector_ch(group, name) end
 ---
 ---`tw.warn(message)`
 function tw.warn(msg) end
+
+---API 9. Starts background HLSL compilation with entry point `main`. Set `options.profile` to
+---`"ps_3_0"`, `"vs_3_0"`, or `"ps_2_0"`. Source is limited to 1 MiB. Keep shader definitions in a
+---single source file or string. Lua shaders have no `#include` resolver.
+---
+---`tw.dx.compile_shader(source, options)` → ShaderJob or nil, reason
+---@param source string
+---@param options { profile: 'ps_3_0'|'vs_3_0'|'ps_2_0' }
+---@return tw.ShaderJob
+function tw.dx.compile_shader(source, options) end
+
+---API 9. Starts background HLSL compilation with entry point `main`. Set `options.profile` to
+---`"ps_3_0"`, `"vs_3_0"`, or `"ps_2_0"`. Source is limited to 1 MiB. Keep shader definitions in a
+---single source file or string. Lua shaders have no `#include` resolver.
+---
+---`tw.dx.compile_shader_file(name, options)` → ShaderJob or nil, reason
+---@param name string
+---@param options { profile: 'ps_3_0'|'vs_3_0'|'ps_2_0' }
+---@return tw.ShaderJob
+function tw.dx.compile_shader_file(name, options) end
+
+---Numeric values for the Direct3D operations exposed in this release.
+---
+---`tw.dx.constants`
+tw.dx.constants = { ALPHABLENDENABLE = 27, ALPHATESTENABLE = 15, COLORWRITEENABLE = 168, COLORWRITE_RGBA = 15, CULLMODE = 22, CULL_NONE = 1, FILLMODE = 8, FILL_SOLID = 3, FILL_WIREFRAME = 2, FILTER_ANISOTROPIC = 3, FILTER_LINEAR = 2, FILTER_POINT = 1, FOGENABLE = 28, MAGFILTER = 5, MAXANISOTROPY = 10, MINFILTER = 6, MIPFILTER = 7, MULTISAMPLEANTIALIAS = 161, SCISSORTESTENABLE = 174, STENCILENABLE = 52, TRANSFORM_PROJECTION = 3, TRANSFORM_VIEW = 2, TRANSFORM_WORLD = 256, TRIANGLELIST = 4, TRIANGLESTRIP = 5, ZENABLE = 7, ZWRITEENABLE = 14 }
+
+---API 7. Addresses a concrete Quest3D **3D Object** by group and channel name or by the zero-based
+---index of the channel within that group. Use an index when names repeat. A subscription waits for its
+---group to load and reattaches when that group is recreated. API 8 also accepts concrete
+---**ImportObject** channels whose surfaces draw through the same geometry renderer.
+---
+---`tw.dx.object3d_ch(group, name_or_index)` → Object3DChannel
+---@param group string
+---@param name_or_index string|integer
+---@return tw.Object3DChannel
+function tw.dx.object3d_ch(group, name_or_index) end
+
+---Registers `fn(device, state)` for the main gameplay render pass. It runs after the world and before
+---the stock HUD. Register during script load or in `tw.on_ready`. The plugin skips frames while the
+---device is unavailable. Use `tw.on_frame` for ImGui HUD drawing.
+---
+---`tw.dx.on_frame(fn)`
+---@param fn fun(device: any, state: tw.StateStack)
+function tw.dx.on_frame(fn) end
+
+---FFI constructors for the views and vertex data used by this API.
+---
+---`tw.dx.structs`
+---@class tw.dx.structs
+tw.dx.structs = {}
+
+---Returns a `uint32_t[1]` output buffer for `GetRenderState` and `GetSamplerState`. Read the result at
+---index 0.
+---
+---`tw.dx.structs.dword()`
+function tw.dx.structs.dword() end
+
+---API 9. Creates a `D3DMATRIX[1]` output buffer for `GetTransform`. After a successful call, read
+---`matrix[0].m[row][column]` with zero-based indices.
+---
+---`tw.dx.structs.matrix()`
+function tw.dx.structs.matrix() end
+
+---Creates a zero-initialized array with `count` pretransformed vertices. The indices start at zero.
+---Each vertex has `x`, `y`, `z`, `rhw` and `color` fields. The color uses D3D9 ARGB byte order.
+---
+---`tw.dx.structs.vertices(count)`
+function tw.dx.structs.vertices(count) end
+
+---Returns a `D3DVIEWPORT9[1]`. Read its fields from index 0 after a successful `GetViewport`.
+---
+---`tw.dx.structs.viewport()`
+function tw.dx.structs.viewport() end
 
 ---Takes a box for this frame without drawing in it, as if something were drawn there. For a widget
 ---that fades out, blinks, or is not drawn every frame: without it, the scripts below move into its

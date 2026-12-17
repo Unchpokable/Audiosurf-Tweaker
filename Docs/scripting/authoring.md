@@ -129,7 +129,8 @@ Comments and trailing commas are allowed.
 | `name` | What the Scripts tab shows. Change it freely. |
 | `author`, `description` | Shown in the Scripts tab. |
 | `version` | **`MAJOR.MINOR.PATCH`, strictly**: three whole numbers, no leading zeros, no `-beta`. |
-| `api` | The version of the `tw` API the script is written against. `4` today: API 2 added `tw.hud.occupied`, `tw.hud.claim` and `tw.hud.place`, API 3 [menu tabs](menus.md) (`tw.ui`) and [storage](storage.md) (`tw.storage`), API 4 [`tw.hud.polyline` and `tw.hud.gradient_polyline`](drawing.md#lines-through-many-points). `twllink --new` writes the current one. |
+| `api` | The minimum scripting API the project needs. `twllink --new` writes the API version that ships with that build. |
+| `requires` | Optional list of capabilities. `["direct3d"]` needs `"api": 5` or later and adds `-- @requires direct3d` to the bundle. |
 | `build.comments` | `"keep"` or `"strip"`. See [Comments](#comments). |
 | `build.embed` | Text files from the project to carry inside the script as comments — see [Embedding files](#embedding-files). |
 | `diagnostics.warnings_as_errors` | Fail the build on any warning. |
@@ -290,7 +291,8 @@ local s = string.formatt("%d", 1)     -- warning TW0307: 'string.formatt' does n
 - **A missing field of a standard library is a warning**: code that tests for a feature
   (`if table.move then`) is allowed to ask about something that is not there.
 
-Only plain names are checked: `tw.hud.text`, `os.execute`. A handle's methods (`handle:get()`) and
+The linker checks plain names such as `tw.hud.text` and `os.execute`, and literal keys such as
+`tw["dx"]`. A handle's methods (`handle:get()`) and
 fields reached through a variable (`local hud = tw.hud; hud.txt()`) are not — the editor, with
 `tw.def.lua`, catches most of those as you type.
 
@@ -298,12 +300,46 @@ fields reached through a variable (`local hud = tw.hud; hud.txt()`) are not — 
 
 `"api"` in `twproject.json` is the version of the `tw` API your script is written against;
 `tw.api_version` in the game is the version the Tweaker provides. The built script carries yours in
-its header (`-- @api 4`), and a Tweaker with an older API **does not run the script** — its row says
+its header (for example, `-- @api 9`), and a Tweaker with an older API **does not run the script** — its row says
 which version it needs — instead of letting it fail on the first name that version does not have.
 
 A name added in a later API than your project's `"api"` is a warning (TW0303): using it means the
 script needs that later version, so raise `"api"` — or do without it. A project whose `"api"` is newer
 than your `twllink` knows is an error (TW0016): update the Tweaker.
+
+### Direct3D approval
+
+Projects can declare `"requires": ["direct3d"]` with `"api": 5` or later.
+For a handwritten script, put `-- @api 5` and `-- @requires direct3d` in
+the opening comment block and save as UTF-8 without a BOM so older plugins
+can read the API version. The first enable asks for approval. Approval
+applies to the installed file's exact bytes, including line endings.
+Disabling the script or detecting a changed file clears its approval.
+
+To use [`tw.dx`](api-reference.md#twdx), set `"api": 6` in the project
+or use `-- @api 6` in a handwritten script. The device and StateStack are
+available inside `tw.dx.on_frame(function(device, state) ... end)` between
+world rendering and the stock HUD. Keep both values inside the callback.
+
+Set `"api": 7` for `tw.dx.object3d_ch(group, name_or_index):on_draw(fn)`.
+Use it to override supported render and sampler states for a specific
+Quest3D 3D Object. [Object draw API](api-reference.md#objecton_drawfn).
+Use API 8 for mip filtering, the device anisotropy limit or an ImportObject
+draw channel.
+
+Use API 9 to write HLSL. Start a compile with
+[`tw.dx.compile_shader`](api-reference.md#direct3d-9)
+or its storage-file form. Poll the returned job from a normal callback
+and pass the ready job to `state:shader(job)` during a Direct3D draw.
+The API uses the registers declared in your HLSL. Upload your own float4
+values through `state:shader_constants(stage, first, values)`.
+
+### Object callback timing
+
+In the in-game **Scripts** tab, the `on_draw` badge shows the time spent
+in a script's object callbacks, averaged in milliseconds per engine
+frame. It includes synchronous work done inside the callbacks.
+Queued render state changes and GPU execution happen later.
 
 ## Errors point at your files
 
@@ -427,6 +463,7 @@ every version.
 | TW0305 | warning | A global assigned without `local`. Once per name. |
 | TW0306 | warning | A global that is neither in the script environment nor assigned by any module. Once per name. |
 | TW0307 | warning | A field of a standard library that does not exist (`string.formatt`). |
+| TW0308 | error | The API name needs a declared capability and its minimum API version. |
 
 Syntax is checked as **LuaJIT 2.1**, the Lua the game runs: `goto`, `0xFFULL` and `\u{...}` are fine;
 Lua 5.3's `//` and `&` are errors, because the game would reject them too.

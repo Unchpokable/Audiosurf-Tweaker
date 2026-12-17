@@ -143,6 +143,10 @@ namespace TweakerUI.Models
         /// <summary>A switch is waiting for the game to confirm it.</summary>
         public bool IsPending => _pending.HasValue;
 
+        /// <summary>Whether the local header or the live plugin reports the Direct3D capability.</summary>
+        public bool RequiresDirect3D => _script.Header.Dangerous
+            || (_live != null && (_live.Requirements & ScriptRequirements.Direct3D) != 0);
+
         /// <summary>
         /// The line under the description while the game is connected and has something to say: why the script
         /// failed or was suspended, that the game has not seen the file yet, or that a switch is waiting. Empty when
@@ -155,7 +159,7 @@ namespace TweakerUI.Models
                 if (_pending.HasValue)
                     return "Waiting for the game...";
                 if (_live == null)
-                    return "";
+                    return _script.AdmissionMessage ?? "";
 
                 switch (_live.Status)
                 {
@@ -165,6 +169,8 @@ namespace TweakerUI.Models
                         return "Suspended: " + (_live.Message.Length > 0 ? _live.Message : "it kept failing or took too long");
                     case ScriptLiveStatus.Missing:
                         return _script.IsMissing ? "" : "The game has not picked this file up yet - refresh to have it look again.";
+                    case ScriptLiveStatus.Off:
+                        return _live.Message;
                     default:
                         return "";
                 }
@@ -205,6 +211,7 @@ namespace TweakerUI.Models
             }
 
             OnPropertyChanged(nameof(IsPending));
+            OnPropertyChanged(nameof(RequiresDirect3D));
             OnPropertyChanged(nameof(LiveText));
             OnPropertyChanged(nameof(HasLiveText));
             OnPropertyChanged(nameof(LiveFailed));

@@ -170,7 +170,7 @@ percent-кодированный пробел (`%20`) вместо пустог�
 ## Сторона плагина
 
 ```
-src/ui/wire_text.hxx/.cxx  percent-кодек L3 (общий) — этап 1, сделано
+src/framework/wire_text.hxx/.cxx  percent-кодек L3 (общий) — этап 1, сделано
 src/ui/qp/
   qp_catalog.hxx/.cxx   каталоги: 19 тегов, 14 персонажей, 6 режимов — этап 1, сделано
   qp_state.hxx/.cxx     модель + writer (IPC-тред) + cache/refresh (рендер-тред) — этап 1, сделано

@@ -2,6 +2,8 @@
 
 #include "ui/ui_main.hxx"
 
+#include "engine/engine_control.hxx"
+
 #include "framework/d3d9_hooks.hxx"
 #include "framework/dinput8_hooks.hxx"
 #include "framework/imgui_backend.hxx"
@@ -14,6 +16,7 @@
 #include "lua/lua_host.hxx"
 #include "lua/lua_remote.hxx"
 
+#include "plugin/bg_work.hxx"
 #include "plugin/diagnostics.hxx"
 
 #include "skybox/sky_ui.hxx"
@@ -192,6 +195,11 @@ namespace tw::ui
 {
 void draw_frame(IDirect3DDevice9* device)
 {
+    // Skybox also runs in sessions where the Quest3D frame spine is unavailable.
+    if(!tw::engine::control::healthy()) {
+        tw::plugin::bg_work::poll();
+    }
+
     // d3d9_hooks.cxx only ever calls this with a device that has already gone through
     // bind_device() (either just now, on hk_end_scene's own late-load path, or earlier from
     // hk_create_device/hk_reset) - and bind_device() always fires the on_device_bound listener

@@ -75,10 +75,14 @@ void state_scope::apply_object(kind entry_kind, DWORD index, IUnknown* object) n
         m_device->SetTexture(index, reinterpret_cast<IDirect3DBaseTexture9*>(object));
         break;
     case kind::vertex_shader:
-        m_device->SetVertexShader(reinterpret_cast<IDirect3DVertexShader9*>(object));
+        if(FAILED(m_device->SetVertexShader(reinterpret_cast<IDirect3DVertexShader9*>(object)))) {
+            m_complete = false;
+        }
         break;
     case kind::pixel_shader:
-        m_device->SetPixelShader(reinterpret_cast<IDirect3DPixelShader9*>(object));
+        if(FAILED(m_device->SetPixelShader(reinterpret_cast<IDirect3DPixelShader9*>(object)))) {
+            m_complete = false;
+        }
         break;
     case kind::vertex_declaration:
         m_device->SetVertexDeclaration(reinterpret_cast<IDirect3DVertexDeclaration9*>(object));
@@ -123,31 +127,34 @@ void state_scope::bind_object(kind entry_kind, DWORD index, IUnknown* current, I
     apply_object(entry_kind, index, wanted);
 }
 
-void state_scope::render_state(D3DRENDERSTATETYPE state, DWORD value) noexcept
+HRESULT state_scope::render_state(D3DRENDERSTATETYPE state, DWORD value) noexcept
 {
     if(m_device == nullptr) {
-        return;
+        return D3DERR_INVALIDCALL;
     }
 
     DWORD previous = 0;
-    if(FAILED(m_device->GetRenderState(state, &previous))) {
+    const HRESULT read = m_device->GetRenderState(state, &previous);
+    if(FAILED(read)) {
         m_complete = false;
-        return;
+        return read;
     }
 
     if(previous == value) {
-        return;
+        return D3D_OK;
     }
 
     entry* pushed = push(kind::render_state);
     if(pushed == nullptr) {
-        return;
+        return E_OUTOFMEMORY;
     }
 
     pushed->token = static_cast<std::uint16_t>(state);
     pushed->value = previous;
 
-    m_device->SetRenderState(state, value);
+    const HRESULT result = m_device->SetRenderState(state, value);
+    m_complete = m_complete && SUCCEEDED(result);
+    return result;
 }
 
 void state_scope::stage_state(DWORD stage, D3DTEXTURESTAGESTATETYPE state, DWORD value) noexcept
@@ -175,35 +182,40 @@ void state_scope::stage_state(DWORD stage, D3DTEXTURESTAGESTATETYPE state, DWORD
     pushed->token = static_cast<std::uint16_t>(state);
     pushed->value = previous;
 
-    m_device->SetTextureStageState(stage, state, value);
+    if(FAILED(m_device->SetTextureStageState(stage, state, value))) {
+        m_complete = false;
+    }
 }
 
-void state_scope::sampler_state(DWORD sampler, D3DSAMPLERSTATETYPE state, DWORD value) noexcept
+HRESULT state_scope::sampler_state(DWORD sampler, D3DSAMPLERSTATETYPE state, DWORD value) noexcept
 {
     if(m_device == nullptr) {
-        return;
+        return D3DERR_INVALIDCALL;
     }
 
     DWORD previous = 0;
-    if(FAILED(m_device->GetSamplerState(sampler, state, &previous))) {
+    const HRESULT read = m_device->GetSamplerState(sampler, state, &previous);
+    if(FAILED(read)) {
         m_complete = false;
-        return;
+        return read;
     }
 
     if(previous == value) {
-        return;
+        return D3D_OK;
     }
 
     entry* pushed = push(kind::sampler_state);
     if(pushed == nullptr) {
-        return;
+        return E_OUTOFMEMORY;
     }
 
     pushed->index = static_cast<std::uint8_t>(sampler);
     pushed->token = static_cast<std::uint16_t>(state);
     pushed->value = previous;
 
-    m_device->SetSamplerState(sampler, state, value);
+    const HRESULT result = m_device->SetSamplerState(sampler, state, value);
+    m_complete = m_complete && SUCCEEDED(result);
+    return result;
 }
 
 void state_scope::texture(DWORD stage, IDirect3DBaseTexture9* texture) noexcept
@@ -328,7 +340,9 @@ void state_scope::fvf(DWORD fvf) noexcept
 
     pushed->object = current;
 
-    m_device->SetFVF(fvf);
+    if(FAILED(m_device->SetFVF(fvf))) {
+        m_complete = false;
+    }
 }
 
 void state_scope::stream_source(UINT stream, IDirect3DVertexBuffer9* buffer, UINT offset, UINT stride) noexcept
@@ -472,12 +486,9 @@ void state_scope::constants(kind entry_kind, UINT first_register, std::span<cons
     pushed->count = static_cast<std::uint16_t>(registers);
     pushed->blob = offset;
 
-    if(pixel) {
-        m_device->SetPixelShaderConstantF(first_register, values.data(), registers);
-    }
-    else {
-        m_device->SetVertexShaderConstantF(first_register, values.data(), registers);
-    }
+    const HRESULT set = pixel ? m_device->SetPixelShaderConstantF(first_register, values.data(), registers)
+                              : m_device->SetVertexShaderConstantF(first_register, values.data(), registers);
+    m_complete = m_complete && SUCCEEDED(set);
 }
 
 void state_scope::vertex_constants(UINT first_register, std::span<const float> values) noexcept

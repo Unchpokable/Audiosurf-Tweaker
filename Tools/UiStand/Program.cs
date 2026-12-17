@@ -6,6 +6,7 @@ using System.Reflection;
 using Avalonia;
 using Avalonia.Animation;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
@@ -49,9 +50,12 @@ static class Program
             case "diffmap": Snapshots.DiffMap(args[1], args[2], args[3]); return 0;
         }
 
-        AppBuilder.Configure<App>().UseSkia().WithInterFont()
-            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }) // real Skia text metrics
-            .SetupWithoutStarting();
+        var builder = AppBuilder.Configure<App>().UseSkia().WithInterFont()
+            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }); // real Skia text metrics
+        if (args[0] == "scripts")
+            builder.SetupWithLifetime(new ClassicDesktopStyleApplicationLifetime { ShutdownMode = ShutdownMode.OnExplicitShutdown });
+        else
+            builder.SetupWithoutStarting();
 
         switch (args[0])
         {

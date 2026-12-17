@@ -5,7 +5,7 @@
 #include "ui/overlay_state.hxx"
 #include "ui/qp/qp_catalog.hxx"
 #include "ui/qp/qp_state.hxx"
-#include "ui/wire_text.hxx"
+#include "framework/wire_text.hxx"
 
 #include <charconv>
 #include <cstddef>
@@ -71,7 +71,7 @@ public:
     // Percent-decoded copy of the next token, for the fields that carry free text.
     std::string next_text()
     {
-        return tw::ui::wire::percent_decode(next());
+        return tw::framework::wire::percent_decode(next());
     }
 
     bool next_int(int& out) noexcept

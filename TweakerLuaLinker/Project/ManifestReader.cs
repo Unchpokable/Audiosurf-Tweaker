@@ -18,6 +18,10 @@ namespace TweakerLuaLinker.Project
     /// </summary>
     internal static class ManifestReader
     {
+        // Keep the manifest gate aligned with the runtime's lua_script.hxx and ScriptHeader.cs.
+        private const string Direct3DCapability = "direct3d";
+        private const int Direct3DAdmissionApi = 5;
+
         private static readonly JsonDocumentOptions _options = new()
         {
             CommentHandling = JsonCommentHandling.Skip,
@@ -26,7 +30,7 @@ namespace TweakerLuaLinker.Project
 
         private static readonly HashSet<string> _topLevel = new(StringComparer.Ordinal)
         {
-            "$schema", "format", "id", "name", "author", "version", "description", "api", "build", "diagnostics",
+            "$schema", "format", "id", "name", "author", "version", "description", "api", "requires", "build", "diagnostics",
         };
 
         private static readonly HashSet<string> _buildFields = new(StringComparer.Ordinal) { "comments", "embed" };
@@ -102,6 +106,15 @@ namespace TweakerLuaLinker.Project
                 if (api != null && api < 1)
                     bag.Add(DiagnosticCodes.ManifestApi, file, $"api must be a positive whole number, got {api}");
 
+                var requirements = ReadStringArray(root, "requires", "requires", bag).Distinct(StringComparer.Ordinal).ToArray();
+                foreach (var requirement in requirements)
+                {
+                    if (requirement != Direct3DCapability)
+                        bag.Add(DiagnosticCodes.ManifestFieldType, file, $"unknown script capability '{requirement}' in 'requires'");
+                    else if (api is < Direct3DAdmissionApi)
+                        bag.Add(DiagnosticCodes.ManifestApi, file, $"'requires: {Direct3DCapability}' needs api {Direct3DAdmissionApi} or higher");
+                }
+
                 var comments = CommentMode.Keep;
                 var embed = new List<string>();
                 if (Section(root, "build", bag) is { } build)
@@ -147,6 +160,7 @@ namespace TweakerLuaLinker.Project
                     Version = version,
                     Description = description,
                     Api = api.Value,
+                    Requires = requirements,
                     Comments = comments,
                     Embed = embed,
                     WarningsAsErrors = warningsAsErrors,

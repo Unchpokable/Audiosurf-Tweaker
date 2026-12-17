@@ -7,7 +7,8 @@ using System.Text.Json;
 namespace TweakerLuaLinker.Api
 {
     /// <summary>One name a script can reach: a global, a field of one, or a method of a handle.</summary>
-    internal sealed record ApiEntry(string Kind, IReadOnlyList<string>? Params, bool Vararg, string? Returns, int Since)
+    internal sealed record ApiEntry(string Kind, IReadOnlyList<string>? Params, bool Vararg, string? Returns, int Since,
+        string? Requires = null, IReadOnlyDictionary<string, string>? ParamTypes = null, int? Value = null)
     {
         public bool IsTable => Kind == "table";
         public bool IsFunction => Kind == "function";
@@ -85,7 +86,12 @@ namespace TweakerLuaLinker.Api
                     e.TryGetProperty("params", out var p) ? p.EnumerateArray().Select(x => x.GetString()!).ToList() : null,
                     e.TryGetProperty("vararg", out var v) && v.GetBoolean(),
                     e.TryGetProperty("returns", out var r) ? r.GetString() : null,
-                    e.TryGetProperty("since", out var s) ? s.GetInt32() : 1);
+                    e.TryGetProperty("since", out var s) ? s.GetInt32() : 1,
+                    e.TryGetProperty("requires", out var capability) ? capability.GetString() : null,
+                    e.TryGetProperty("param_types", out var types)
+                        ? types.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString()!, StringComparer.Ordinal)
+                        : null,
+                    e.TryGetProperty("value", out var value) ? value.GetInt32() : null);
             }
             return result;
         }

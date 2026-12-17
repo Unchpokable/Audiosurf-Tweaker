@@ -320,7 +320,7 @@ Gradient, Music, Clouds и Minimal — пресеты генератора пр�
 
 - **Вид** — написание `module.json`, `config::kind_key`: `program`, `packed`, `shader_file`, `file`, `face_dir`,
   `package`. Пара «вид + id» — ровно то, что хранит конфиг и что листит каталог, поэтому сопоставление — сравнение.
-- **Id** — `catalog_entry.id`, percent-encoded UTF-8 (`ui/wire_text` ↔ `Uri.EscapeDataString`). Для дисковых —
+- **Id** — `catalog_entry.id`, percent-encoded UTF-8 (`framework/wire_text` ↔ `Uri.EscapeDataString`). Для дисковых —
   имя записи в `Skyboxes\`, сравнение без учёта регистра.
 - **Имя** — `display_name`, percent-encoded.
 - **Статус** активного неба — одно слово: `off` (реплейсер выключен), `waiting` (игра ещё не рисовала небо),

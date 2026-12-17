@@ -5,211 +5,355 @@
 #include "engine/channel_ref.hxx"
 #include "engine/channel_vtable.hxx"
 #include "engine/engine_control.hxx"
-#include "engine/engine_frame.hxx"
+#include "engine/object_data_hook.hxx"
+
 #include "framework/channel_shim.hxx"
 #include "framework/d3d9_hooks.hxx"
 #include "framework/d3d9_state.hxx"
-#include "framework/present_channel.hxx"
+
 #include "lua/lua_log.hxx"
-#include "plugin/paths.hxx"
+#include "lua/lua_registry.hxx"
+#include "lua/lua_sched.hxx"
+#include "lua/lua_shader.hxx"
+#include "lua/lua_vm.hxx"
 
 namespace
 {
 namespace shim = tw::framework::channel_shim;
+namespace object_data = tw::engine::object_data_hook;
 namespace d3d9 = tw::framework::d3d9;
-namespace frame = tw::engine::frame;
 namespace groups = tw::engine::groups;
 namespace log = tw::lua::log;
-
-using clock = std::chrono::steady_clock;
-using milliseconds = std::chrono::duration<double, std::milli>;
+namespace shader = tw::lua::shader;
 
 constexpr GUID k_channel_caller { 0x9E2350D9, 0xA93D, 0x4CC1, { 0xBC, 0xCE, 0x93, 0x0A, 0x60, 0xAF, 0x14, 0xA4 } };
 constexpr GUID k_object { 0x10C20C0A, 0x7A55, 0x4084, { 0x86, 0x76, 0x95, 0xE5, 0x69, 0x9B, 0xCE, 0xC2 } };
-constexpr int k_trace_frames = 4;
-constexpr std::size_t k_timing_frames = 120;
-constexpr auto k_marker_time = std::chrono::seconds { 3 };
-constexpr DWORD k_unavailable = std::numeric_limits<DWORD>::max();
+constexpr GUID k_import_object { 0x624FAFE1, 0x326D, 0x4444, { 0x87, 0x68, 0xD0, 0xD4, 0x05, 0xFE, 0x0D, 0x23 } };
 
-enum class phase { trace, baseline, scoped, finished };
-enum class target_id : std::size_t { hud, road, rocket, count };
-constexpr std::size_t k_target_count = static_cast<std::size_t>(target_id::count);
+constexpr DWORD k_pixel_samplers = 16;
+constexpr DWORD k_render_slot = k_pixel_samplers;
+constexpr UINT k_vertex_registers = 256;
+constexpr UINT k_pixel_registers = 224;
 
-struct target {
-    target_id id;
-    const char* group_name;
-    int channel_index;
-    const char* name;
-    GUID type;
-    A3d_ChannelGroup* group = nullptr;
-    A3d_Channel* channel = nullptr;
-    int traces = 0;
+template<UINT Count>
+struct shader_constants {
+    std::array<float, Count * 4> values;
+    std::bitset<Count> written;
+
+    void set(UINT first, std::span<const float> data) noexcept
+    {
+        std::ranges::copy(data, values.begin() + first * 4);
+        for(UINT i = first; i < first + data.size() / 4; ++i) {
+            written.set(i);
+        }
+    }
+
+    // Visit contiguous runs, leaving game-owned registers between them alone.
+    void visit(auto&& run) const noexcept
+    {
+        UINT at = 0;
+        while(at < Count) {
+            if(!written.test(at)) {
+                ++at;
+                continue;
+            }
+            const UINT first = at++;
+            while(at < Count && written.test(at)) {
+                ++at;
+            }
+            run(first, std::span(values).subspan(first * 4, (at - first) * 4));
+        }
+    }
+
+    void merge(const shader_constants& other) noexcept
+    {
+        if(other.written.any()) {
+            other.visit([&](UINT first, auto data) {
+                set(first, data);
+            });
+        }
+    }
 };
 
-struct state_snapshot {
-    DWORD min_filter = k_unavailable;
-    DWORD mag_filter = k_unavailable;
-    DWORD anisotropy = k_unavailable;
-    DWORD antialias = k_unavailable;
+struct shader_settings {
+    shader::binding binding;
+    shader_constants<k_vertex_registers> vs;
+    shader_constants<k_pixel_registers> ps;
+
+    void merge(const shader_settings& other) noexcept
+    {
+        if(other.binding.vertex) {
+            binding.vertex = other.binding.vertex;
+            vs.written.reset();
+            vs.merge(other.vs);
+        }
+        if(other.binding.pixel) {
+            binding.pixel = other.binding.pixel;
+            ps.written.reset();
+            ps.merge(other.ps);
+        }
+    }
+
+    bool apply(d3d9::state_scope& scope) const noexcept
+    {
+        if(binding.vertex) {
+            scope.vertex_shader(binding.vertex.get());
+            vs.visit([&](UINT first, auto data) {
+                scope.vertex_constants(first, data);
+            });
+        }
+        if(binding.pixel) {
+            scope.pixel_shader(binding.pixel.get());
+            ps.visit([&](UINT first, auto data) {
+                scope.pixel_constants(first, data);
+            });
+        }
+        return scope.complete();
+    }
 };
 
-struct target_frame {
-    unsigned calls = 0;
-    unsigned draws = 0;
+struct draw_setting {
+    DWORD slot;
+    DWORD state;
+    DWORD value;
 };
 
-struct frame_sample {
-    clock::time_point started;
-    std::array<target_frame, k_target_count> targets {};
-    unsigned present_calls = 0;
-    unsigned trials = 0;
-    unsigned failed_draws = 0;
-    milliseconds draw_probe_cpu {};
-    bool device_changed = false;
+struct draw_settings {
+    // Four filtering settings per pixel sampler and one render state. Repeated writes replace the value.
+    std::array<draw_setting, k_pixel_samplers * 4 + 1> entries;
+    std::size_t count = 0;
+    std::unique_ptr<shader_settings> shaders;
+
+    shader_settings& shader_state() noexcept
+    {
+        if(shaders == nullptr) {
+            shaders = std::make_unique<shader_settings>();
+        }
+        return *shaders;
+    }
+
+    void set(DWORD slot, DWORD state, DWORD value) noexcept
+    {
+        for(auto& entry : std::span(entries).first(count)) {
+            if(entry.slot == slot && entry.state == state) {
+                entry.value = value;
+                return;
+            }
+        }
+        entries[count++] = { slot, state, value };
+    }
+
+    void merge(draw_settings& other) noexcept
+    {
+        for(const auto& entry : std::span(other.entries).first(other.count)) {
+            set(entry.slot, entry.state, entry.value);
+        }
+        if(other.shaders != nullptr) {
+            if(shaders == nullptr) {
+                shaders = std::move(other.shaders);
+            }
+            else {
+                shaders->merge(*other.shaders);
+            }
+        }
+    }
+
+    bool apply(d3d9::state_scope& scope) const noexcept
+    {
+        for(const auto& entry : std::span(entries).first(count)) {
+            const HRESULT result = entry.slot == k_render_slot
+                ? scope.render_state(static_cast<D3DRENDERSTATETYPE>(entry.state), entry.value)
+                : scope.sampler_state(entry.slot, static_cast<D3DSAMPLERSTATETYPE>(entry.state), entry.value);
+            if(FAILED(result)) {
+                return false;
+            }
+        }
+        return shaders == nullptr || shaders->apply(scope);
+    }
 };
 
-struct object_call {
-    target& object;
-    bool trace;
-    bool traced_draw = false;
+struct draw_subscriber {
+    int id;
+    std::uint64_t order;
 };
 
-struct timing_window {
-    std::array<double, k_timing_frames> engine_ms {};
-    std::array<double, k_timing_frames> probe_ms {};
-    std::size_t frames = 0;
-    unsigned trials = 0;
-    unsigned failed_draws = 0;
-    unsigned hud_calls = 0;
-    unsigned present_calls = 0;
-    unsigned road_calls = 0;
-    unsigned road_draws = 0;
-    unsigned rocket_calls = 0;
-    unsigned rocket_draws = 0;
+struct object_binding {
+    A3d_Channel* channel;
+    A3d_ChannelGroup* group;
+    groups::generation generation;
+    std::shared_ptr<std::vector<draw_subscriber>> subscribers;
 };
 
-std::array<target, k_target_count> g_targets {{
-    { target_id::hud, "XX_StartHere", 2, "Do_GUI", k_channel_caller },
-    { target_id::road, "Render_IndustrialTunnel", 7477, "ZZRoadSurfaceWhite", k_object },
-    { target_id::rocket, "PlayerCar_Rocket2", 1, "Rocket2_StaticFront", k_object },
-}};
+struct object_context {
+    std::shared_ptr<const std::vector<draw_subscriber>> subscribers;
+    std::uint64_t epoch;
+    draw_settings settings;
+    bool collected = false;
+};
+
+struct frame_context {
+    IDirect3DDevice9* device;
+    std::optional<d3d9::state_scope> scope;
+    std::uint64_t token = 0;
+    int owner = -1;
+    bool diffuse = false;
+    draw_settings* object_settings = nullptr;
+    draw_settings pending;
+    shader::binding bound_shaders;
+};
+
+struct diffuse_vertex {
+    float x, y, z, rhw;
+    DWORD color;
+};
+
 bool g_registered = false;
-bool g_enabled = false;
-bool g_in_frame = false;
+bool g_initialized = false;
+bool g_listening = false;
 bool g_warned_missing_unload_hook = false;
-bool g_reported_unavailable_device = false;
+bool g_warned_stream_hook = false;
 std::optional<std::uint32_t> g_group_revision;
+A3d_ChannelGroup* g_hud_group = nullptr;
+A3d_Channel* g_hud_channel = nullptr;
+
 IDirect3DDevice9* g_device = nullptr;
 bool g_device_ready = false;
+bool g_device_changed = false;
+bool g_dispatched = false;
+std::uint64_t g_device_epoch = 0;
+std::optional<bool> g_object_device_ok;
 D3DCAPS9 g_caps {};
-phase g_phase = phase::trace;
-clock::time_point g_marker_until {};
-int g_trace_frames = 0;
-int g_frames_without_hud = 0;
-frame_sample g_frame;
-timing_window g_window;
-object_call* g_object_call = nullptr;
+bool g_warned_draw_state = false;
 
-target_frame& counts(target_id id) noexcept
-{
-    return g_frame.targets[static_cast<std::size_t>(id)];
-}
+std::vector<std::unique_ptr<object_binding>> g_objects;
 
-void rearm() noexcept
+thread_local bool g_in_engine_pass = false;
+thread_local frame_context* g_context = nullptr;
+thread_local object_context* g_object = nullptr;
+thread_local d3d9::state_scope* g_object_scope = nullptr;
+std::uint64_t g_last_token = 0;
+
+// Also used when Reset interrupts a callback or the prelude dispatcher itself fails.
+void close_callback(frame_context& context) noexcept
 {
-    g_phase = phase::trace;
-    g_marker_until = {};
-    g_trace_frames = 0;
-    g_reported_unavailable_device = false;
-    g_window = {};
-    for(target& item : g_targets) {
-        item.traces = 0;
+    if(context.token == 0) {
+        return;
     }
+    context.token = 0;
+    context.owner = -1;
+    context.diffuse = false;
+    context.scope.reset();
+    context.bound_shaders = {};
+    context.pending.count = 0;
+    context.pending.shaders.reset();
 }
 
 IDirect3DDevice9* usable_device() noexcept
 {
-    return g_device_ready && !g_frame.device_changed ? g_device : nullptr;
+    return g_device_ready && !g_device_changed ? g_device : nullptr;
 }
 
-void trace_state(const char* object, const char* point, const state_snapshot& state, const char* texture, HRESULT result = D3D_OK) noexcept
+auto find_object(A3d_Channel* channel) noexcept
 {
-    log::writef(-1, "info", "d3d-probe",
-        "frame={} {} {} stage0_texture={} min={} mag={} max_aniso={} msaa_state={} hr=0x{:08X}",
-        frame::count(), object, point, texture, state.min_filter, state.mag_filter, state.anisotropy, state.antialias,
-        static_cast<unsigned long>(result));
+    return std::ranges::find_if(g_objects, [channel](const auto& entry) {
+        return entry->channel == channel;
+    });
 }
 
-state_snapshot snapshot(IDirect3DDevice9* device) noexcept
+std::vector<draw_subscriber>& edit_subscribers(object_binding& binding)
 {
-    state_snapshot state;
-    const auto sampler = [device](D3DSAMPLERSTATETYPE type) noexcept {
-        DWORD value = 0;
-        return SUCCEEDED(device->GetSamplerState(0, type, &value)) ? value : k_unavailable;
-    };
-
-    state.min_filter = sampler(D3DSAMP_MINFILTER);
-    state.mag_filter = sampler(D3DSAMP_MAGFILTER);
-    state.anisotropy = sampler(D3DSAMP_MAXANISOTROPY);
-    DWORD value = 0;
-    if(SUCCEEDED(device->GetRenderState(D3DRS_MULTISAMPLEANTIALIAS, &value))) {
-        state.antialias = value;
+    if(binding.subscribers.use_count() > 1) {
+        binding.subscribers = std::make_shared<std::vector<draw_subscriber>>(*binding.subscribers);
     }
-
-    return state;
+    return *binding.subscribers;
 }
 
-D3DSURFACE_DESC target_desc(IDirect3DDevice9* device) noexcept
+void wrap_object(A3d_Channel* channel, void* edx, void* user, shim::original_call_fn original) noexcept
 {
-    D3DSURFACE_DESC desc {};
-    IDirect3DSurface9* target_surface = nullptr;
-    if(SUCCEEDED(device->GetRenderTarget(0, &target_surface)) && target_surface != nullptr) {
-        (void)target_surface->GetDesc(&desc);
-        target_surface->Release();
-    }
-
-    return desc;
+    const auto* binding = static_cast<const object_binding*>(user);
+    object_context context { binding->subscribers, g_device_epoch };
+    auto* const previous = std::exchange(g_object, &context);
+    original(channel, edx);
+    g_object = previous;
 }
 
-void trace_hud(IDirect3DDevice9* device, const D3DVIEWPORT9& viewport, HRESULT result) noexcept
+void draw_geometry(
+    A3d_Channel* channel,
+    void* edx,
+    shim::original_call_fn original,
+    object_context& object,
+    IDirect3DDevice9* device) noexcept
 {
-    IDirect3DSurface9* target_surface = nullptr;
-    IDirect3DSurface9* back_buffer = nullptr;
-    IDirect3DSurface9* depth = nullptr;
-    D3DSURFACE_DESC color_desc {};
-    D3DSURFACE_DESC depth_desc {};
+    if(!object.collected) {
+        object.collected = true;
+        frame_context context { device };
+        context.object_settings = &object.settings;
+        g_context = &context;
+        for(const auto& subscriber : *object.subscribers) {
+            if(object.epoch != g_device_epoch) {
+                break;
+            }
+            tw::lua::sched::dispatch_dx_draw(subscriber.id, device);
+            close_callback(context);
+        }
+        g_context = nullptr;
+    }
 
-    (void)device->GetRenderTarget(0, &target_surface);
-    (void)device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer);
-    (void)device->GetDepthStencilSurface(&depth);
-    if(target_surface != nullptr) {
-        (void)target_surface->GetDesc(&color_desc);
-    }
-    if(depth != nullptr) {
-        (void)depth->GetDesc(&depth_desc);
+    if((object.settings.count == 0 && object.settings.shaders == nullptr) || object.epoch != g_device_epoch) {
+        original(channel, edx);
+        return;
     }
 
-    log::writef(-1, "info", "d3d-probe",
-        "frame={} tree={} Do_GUI device={} back_buffer={} rt={}x{} fmt={} msaa={}/{} depth_fmt={} depth_msaa={}/{} "
-        "viewport={},{},{}x{} marker_hr=0x{:08X}",
-        frame::count(), frame::tree_count(), static_cast<void*>(device),
-        back_buffer != nullptr && target_surface == back_buffer,
-        color_desc.Width, color_desc.Height, static_cast<int>(color_desc.Format), static_cast<int>(color_desc.MultiSampleType),
-        color_desc.MultiSampleQuality, static_cast<int>(depth_desc.Format), static_cast<int>(depth_desc.MultiSampleType),
-        depth_desc.MultiSampleQuality, viewport.X, viewport.Y, viewport.Width, viewport.Height, static_cast<unsigned long>(result));
-
-    if(depth != nullptr) {
-        depth->Release();
+    d3d9::state_scope scope(device);
+    if(!object.settings.apply(scope)) {
+        scope.restore();
+        if(!std::exchange(g_warned_draw_state, true)) {
+            log::write(-1, "warning", "tw.dx.object3d_ch:on_draw", "could not apply draw state; drawing with game settings");
+        }
+        original(channel, edx);
+        return;
     }
-    if(back_buffer != nullptr) {
-        back_buffer->Release();
-    }
-    if(target_surface != nullptr) {
-        target_surface->Release();
-    }
+    g_object_scope = &scope;
+    original(channel, edx);
+    g_object_scope = nullptr;
 }
 
-HRESULT draw_marker(IDirect3DDevice9* device, const D3DVIEWPORT9& viewport) noexcept
+void wrap_stream(A3d_Channel* channel, void* edx, shim::original_call_fn original) noexcept
+{
+    // Both regular ObjectData and verified derived channels reach this method through slot 22.
+    // The per-instance CallChannel wrapper supplies the object only during its original call.
+    auto* const object = g_object;
+    if(object == nullptr || !g_in_engine_pass || object->epoch != g_device_epoch || g_context != nullptr || g_object_scope != nullptr) {
+        original(channel, edx);
+        return;
+    }
+
+    IDirect3DDevice9* const device = usable_device();
+    if(device != nullptr) {
+        if(!g_object_device_ok) {
+            g_object_device_ok = device->TestCooperativeLevel() == D3D_OK;
+        }
+        if(*g_object_device_ok) {
+            draw_geometry(channel, edx, original, *object, device);
+            return;
+        }
+    }
+    original(channel, edx);
+}
+
+void use_diffuse(d3d9::state_scope& scope) noexcept
+{
+    scope.vertex_shader(nullptr);
+    scope.pixel_shader(nullptr);
+    scope.fvf(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    scope.stage_state(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    scope.stage_state(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    scope.stage_state(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    scope.stage_state(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    scope.stage_state(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+}
+
+HRESULT draw_up(IDirect3DDevice9* device, D3DPRIMITIVETYPE primitive, UINT count, const void* vertices) noexcept
 {
     // DrawPrimitiveUP clears stream 0. Preserve it even if the scope never sets a stream.
     IDirect3DVertexBuffer9* stream = nullptr;
@@ -220,368 +364,147 @@ HRESULT draw_marker(IDirect3DDevice9* device, const D3DVIEWPORT9& viewport) noex
         return saved;
     }
 
-    struct vertex {
-        float x, y, z, rhw;
-        DWORD color;
-    };
-    // Cover the stock top HUD band (XX_gui::Do_ShowScore), so its frame and text can overlap the marker.
-    const float left = static_cast<float>(viewport.X);
-    const float right = left + static_cast<float>(viewport.Width);
-    const float top = static_cast<float>(viewport.Y);
-    const float bottom = top + static_cast<float>(viewport.Height) * 0.14f;
-    constexpr DWORD k_magenta = 0xFFFF18D8;
-    const std::array<vertex, 4> vertices {{
-        { left, top, 0.0f, 1.0f, k_magenta },
-        { right, top, 0.0f, 1.0f, k_magenta },
-        { left, bottom, 0.0f, 1.0f, k_magenta },
-        { right, bottom, 0.0f, 1.0f, k_magenta },
-    }};
-
-    d3d9::state_scope scope(device);
-    scope.vertex_shader(nullptr);
-    scope.pixel_shader(nullptr);
-    scope.fvf(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-    scope.stage_state(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-    scope.stage_state(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-    scope.stage_state(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-    scope.stage_state(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-    scope.stage_state(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-    scope.render_state(D3DRS_ZENABLE, D3DZB_FALSE);
-    scope.render_state(D3DRS_ZWRITEENABLE, FALSE);
-    scope.render_state(D3DRS_CULLMODE, D3DCULL_NONE);
-    scope.render_state(D3DRS_FILLMODE, D3DFILL_SOLID);
-    scope.render_state(D3DRS_COLORWRITEENABLE, 0xF);
-    scope.render_state(D3DRS_ALPHABLENDENABLE, FALSE);
-    scope.render_state(D3DRS_ALPHATESTENABLE, FALSE);
-    scope.render_state(D3DRS_STENCILENABLE, FALSE);
-    scope.render_state(D3DRS_SCISSORTESTENABLE, FALSE);
-    scope.render_state(D3DRS_FOGENABLE, FALSE);
-
-    HRESULT result = D3DERR_INVALIDCALL;
-    if(scope.complete()) {
-        result = device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, vertices.data(), sizeof(vertex));
-        if(stream != nullptr) {
-            const HRESULT restored = device->SetStreamSource(0, stream, offset, stride);
-            if(SUCCEEDED(result) && FAILED(restored)) {
-                result = restored;
-            }
-        }
+    const HRESULT drawn = device->DrawPrimitiveUP(primitive, count, vertices, sizeof(diffuse_vertex));
+    if(stream == nullptr) {
+        return drawn;
     }
 
-    if(stream != nullptr) {
-        stream->Release();
-    }
-
-    return result;
+    const HRESULT restored = device->SetStreamSource(0, stream, offset, stride);
+    stream->Release();
+    return FAILED(drawn) ? drawn : restored;
 }
 
-void before_hud() noexcept
+void dispatch_frame() noexcept
 {
-    if(++counts(target_id::hud).calls != 1 || g_phase != phase::trace) {
+    if(!g_listening || !g_in_engine_pass || g_context != nullptr || g_dispatched) {
         return;
     }
 
     IDirect3DDevice9* const device = usable_device();
-    if(device == nullptr) {
+    if(device == nullptr || device->TestCooperativeLevel() != D3D_OK) {
         return;
     }
 
-    const HRESULT device_result = device->TestCooperativeLevel();
-    if(FAILED(device_result)) {
-        g_frame.device_changed = true;
-        if(!std::exchange(g_reported_unavailable_device, true)) {
-            log::writef(-1, "warning", "d3d-probe", "frame={} Do_GUI device unavailable hr=0x{:08X}",
-                frame::count(), static_cast<unsigned long>(device_result));
-        }
-        return;
-    }
-
-    if(g_marker_until == clock::time_point {}) {
-        g_marker_until = clock::now() + k_marker_time;
-    }
-
-    D3DVIEWPORT9 viewport {};
-    const HRESULT viewport_result = device->GetViewport(&viewport);
-    const HRESULT marker = SUCCEEDED(viewport_result) ? draw_marker(device, viewport) : viewport_result;
-    if(g_trace_frames < k_trace_frames) {
-        trace_hud(device, viewport, marker);
-    }
+    frame_context context { device };
+    g_context = &context;
+    g_dispatched = tw::lua::sched::dispatch_dx_frame(device);
+    close_callback(context);
+    g_context = nullptr;
 }
 
-void wrap_channel(A3d_Channel* channel, void* edx, void* user, shim::original_call_fn original) noexcept
+void wrap_hud(A3d_Channel* channel, void* edx, void*, shim::original_call_fn original) noexcept
 {
-    if(!g_in_frame || g_phase == phase::finished) {
-        original(channel, edx);
-        return;
-    }
-
-    target& object = *static_cast<target*>(user);
-    if(object.id == target_id::hud) {
-        before_hud();
-        original(channel, edx);
-        return;
-    }
-
-    const bool first = ++counts(object.id).calls == 1;
-    IDirect3DDevice9* const device = usable_device();
-    const bool trace = device != nullptr && first && g_phase == phase::trace && object.traces < k_trace_frames;
-    if(trace) {
-        trace_state(object.name, "channel-in", snapshot(device), "unknown");
-    }
-
-    object_call call { object, trace };
-    object_call* const previous = std::exchange(g_object_call, &call);
+    dispatch_frame();
     original(channel, edx);
-    g_object_call = previous;
-
-    if(trace && usable_device() == device) {
-        trace_state(object.name, "channel-out", snapshot(device), "unknown");
-    }
-    if(trace) {
-        ++object.traces;
-    }
 }
 
-bool anisotropy_supported() noexcept
+void attach_hud() noexcept
 {
-    return g_caps.MaxAnisotropy > 1 && (g_caps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC) != 0;
+    constexpr auto group_name = "XX_StartHere";
+    constexpr int channel_index = 2;
+    constexpr auto channel_name = "Do_GUI";
+
+    A3d_ChannelGroup* const group = tw::engine::channels::find_group(group_name);
+    if(group == nullptr || group == g_hud_group) {
+        return;
+    }
+    g_hud_group = group;
+
+    A3d_Channel* const channel = tw::engine::channels::find_channel_at(group, channel_index);
+    const char* const name = channel != nullptr ? tw::engine::channels::name_of(channel) : nullptr;
+    if(name == nullptr || std::strcmp(name, channel_name) != 0 || !tw::engine::channel_kind::is_type(channel, k_channel_caller)
+        || !tw::engine::vtable::slot_is_code(channel, sizeof(void*))
+        || !shim::subscribe_wrapper(channel, group, &wrap_hud, &g_hud_channel)) {
+        log::writef(-1, "warning", "tw.dx.on_frame", "cannot hook {}#{} ({})", group_name, channel_index, channel_name);
+        return;
+    }
+
+    g_hud_channel = channel;
 }
 
-void apply_anisotropy(d3d9::state_scope& scope) noexcept
+void detach_hud() noexcept
 {
-    scope.sampler_state(0, D3DSAMP_MINFILTER, D3DTEXF_ANISOTROPIC);
-    scope.sampler_state(0, D3DSAMP_MAXANISOTROPY, std::min(g_caps.MaxAnisotropy, 4ul));
+    if(g_hud_channel != nullptr) {
+        shim::unsubscribe(g_hud_channel, &g_hud_channel);
+    }
+    g_hud_channel = nullptr;
+    g_hud_group = nullptr;
+    g_group_revision.reset();
 }
 
-HRESULT probe_draw(IDirect3DDevice9* device, IDirect3DBaseTexture9* texture, void* context, d3d9::draw_submit_fn submit) noexcept
+void on_group_unloading(A3d_ChannelGroup* group, groups::generation generation) noexcept
 {
-    if(g_object_call == nullptr || usable_device() != device) {
-        return submit(context);
+    if(g_hud_group == group) {
+        // The group teardown already removed the shim.
+        g_hud_channel = nullptr;
+        g_hud_group = nullptr;
     }
-
-    object_call& call = *g_object_call;
-    ++counts(call.object.id).draws;
-    const bool trace = call.trace && !std::exchange(call.traced_draw, true);
-    const bool textured = texture != nullptr;
-    const bool anisotropy = textured && anisotropy_supported();
-
-    if(trace) {
-        const state_snapshot before = snapshot(device);
-        const D3DSURFACE_DESC color = target_desc(device);
-        const bool msaa = color.MultiSampleType != D3DMULTISAMPLE_NONE && before.antialias != k_unavailable
-            && (g_caps.RasterCaps & D3DPRASTERCAPS_MULTISAMPLE_TOGGLE) != 0;
-        const char* const texture_status = textured ? "bound" : "none";
-        trace_state(call.object.name, "draw-before", before, texture_status);
-        log::writef(-1, "info", "d3d-probe", "frame={} {} draw target={}x{} samples={}/{} anisotropy={} msaa_toggle={}",
-            frame::count(), call.object.name, color.Width, color.Height, static_cast<int>(color.MultiSampleType),
-            color.MultiSampleQuality, anisotropy, msaa);
-
-        if(call.object.traces == 1 && (anisotropy || msaa)) {
-            d3d9::state_scope scope(device);
-            if(anisotropy) {
-                apply_anisotropy(scope);
-            }
-            if(msaa) {
-                scope.render_state(D3DRS_MULTISAMPLEANTIALIAS, before.antialias == 0 ? TRUE : FALSE);
-            }
-
-            const state_snapshot applied = snapshot(device);
-            const HRESULT result = submit(context);
-            scope.restore();
-            trace_state(call.object.name, "draw-applied", applied, texture_status);
-            trace_state(call.object.name, "draw-restored", snapshot(device), texture_status, result);
-            return result;
-        }
-    }
-
-    if(g_phase != phase::baseline && g_phase != phase::scoped) {
-        return submit(context);
-    }
-
-    const auto started = clock::now();
-    if(g_phase == phase::scoped && anisotropy) {
-        d3d9::state_scope scope(device);
-        apply_anisotropy(scope);
-        const auto before = clock::now();
-        const HRESULT result = submit(context);
-        const auto after = clock::now();
-        scope.restore();
-        g_frame.draw_probe_cpu += (before - started) + (clock::now() - after);
-        ++g_frame.trials;
-        g_frame.failed_draws += FAILED(result);
-        return result;
-    }
-
-    const auto before = clock::now();
-    const HRESULT result = submit(context);
-    const auto after = clock::now();
-    g_frame.draw_probe_cpu += (before - started) + (clock::now() - after);
-    g_frame.failed_draws += FAILED(result);
-    return result;
-}
-
-void attach_targets() noexcept
-{
-    for(target& item : g_targets) {
-        if(item.channel != nullptr) {
-            continue;
-        }
-
-        A3d_ChannelGroup* const group = tw::engine::channels::find_group(item.group_name);
-        if(group == nullptr || group == item.group) {
-            continue;
-        }
-        item.group = group;
-
-        A3d_Channel* const channel = tw::engine::channels::find_channel_at(group, item.channel_index);
-        const char* const name = channel != nullptr ? tw::engine::channels::name_of(channel) : nullptr;
-        if(name == nullptr || std::strcmp(name, item.name) != 0 || !tw::engine::channel_kind::is_type(channel, item.type)
-            || !tw::engine::vtable::slot_is_code(channel, sizeof(void*))
-            || !shim::subscribe_wrapper(channel, group, &wrap_channel, &item)) {
-            log::writef(-1, "warning", "d3d-probe", "{}#{} expected {} found {}", item.group_name, item.channel_index, item.name,
-                name != nullptr ? name : "<none>");
-            continue;
-        }
-
-        item.channel = channel;
-        item.traces = 0;
-        log::writef(-1, "info", "d3d-probe", "attached {}#{} {} generation={}", item.group_name, item.channel_index,
-            item.name, groups::generation_of(group));
-    }
-}
-
-void on_group_unloading(A3d_ChannelGroup* group, groups::generation) noexcept
-{
-    for(target& item : g_targets) {
-        if(item.group == group) {
-            item.channel = nullptr;
-            item.group = nullptr;
-        }
+    // The groups hook already retired the channel shims, including in-flight wrappers.
+    std::erase_if(g_objects, [group, generation](const auto& binding) {
+        return binding->group == group && binding->generation == generation;
+    });
+    if(g_objects.empty()) {
+        object_data::request(nullptr);
     }
 }
 
 void begin_frame() noexcept
 {
-    if(!g_enabled) {
+    if(!g_initialized) {
+        return;
+    }
+
+    shader::purge_discarded();
+    if(object_data::retrying_attach()) {
+        if(!std::exchange(g_warned_stream_hook, true)) {
+            log::write(-1, "warning", "tw.dx.object3d_ch:on_draw", "waiting for Quest3D's StreamVertexData hook");
+        }
+    }
+    else {
+        g_warned_stream_hook = false;
+    }
+    if(!g_listening) {
+        detach_hud();
+    }
+    if(!g_listening && g_objects.empty()) {
         return;
     }
 
     if(!groups::hooks_installed()) {
         if(!std::exchange(g_warned_missing_unload_hook, true)) {
-            log::write(-1, "warning", "d3d-probe", "waiting for Quest3D group unload hooks");
+            log::write(-1, "warning", "tw.dx.on_frame", "waiting for Quest3D group unload hooks");
         }
         return;
     }
 
-    if(const auto revision = groups::revision(); revision != g_group_revision) {
+    if(const auto revision = groups::revision(); g_listening && revision != g_group_revision) {
         g_group_revision = revision;
-        attach_targets();
+        if(g_hud_channel == nullptr) {
+            attach_hud();
+        }
     }
 
-    g_frame = {};
-    g_frame.started = clock::now();
-    g_in_frame = true;
-}
-
-void on_present() noexcept
-{
-    if(g_in_frame) {
-        ++g_frame.present_calls;
-    }
-}
-
-void record_timing() noexcept
-{
-    const auto index = g_window.frames++;
-    g_window.engine_ms[index] = milliseconds(clock::now() - g_frame.started).count();
-    g_window.probe_ms[index] = g_frame.draw_probe_cpu.count();
-    g_window.trials += g_frame.trials;
-    g_window.failed_draws += g_frame.failed_draws;
-    g_window.hud_calls += counts(target_id::hud).calls;
-    g_window.present_calls += g_frame.present_calls;
-    g_window.road_calls += counts(target_id::road).calls;
-    g_window.road_draws += counts(target_id::road).draws;
-    g_window.rocket_calls += counts(target_id::rocket).calls;
-    g_window.rocket_draws += counts(target_id::rocket).draws;
-
-    if(g_window.frames < k_timing_frames) {
-        return;
-    }
-
-    std::ranges::sort(g_window.engine_ms);
-    std::ranges::sort(g_window.probe_ms);
-    constexpr std::size_t k_p50 = k_timing_frames / 2 - 1;
-    constexpr std::size_t k_p95 = k_timing_frames * 95 / 100 - 1;
-    log::writef(-1, "info", "d3d-probe",
-        "timing={} frames={} engine_ms p50={:.3f} p95={:.3f} draw_probe_cpu_us/frame p50={:.2f} p95={:.2f} "
-        "hud={} Present-channel={} road calls/draws={}/{} rocket calls/draws={}/{} scopes={} failed_draws={}",
-        g_phase == phase::baseline ? "baseline" : "scoped", g_window.frames, g_window.engine_ms[k_p50], g_window.engine_ms[k_p95],
-        g_window.probe_ms[k_p50] * 1000, g_window.probe_ms[k_p95] * 1000, g_window.hud_calls, g_window.present_calls,
-        g_window.road_calls, g_window.road_draws,
-        g_window.rocket_calls, g_window.rocket_draws, g_window.trials, g_window.failed_draws);
-
-    g_window = {};
-    g_phase = g_phase == phase::baseline ? phase::scoped : phase::finished;
+    g_device_changed = false;
+    g_dispatched = false;
+    g_object_device_ok.reset();
+    g_in_engine_pass = true;
 }
 
 void end_frame() noexcept
 {
-    if(!g_in_frame) {
-        return;
-    }
-
-    g_in_frame = false;
-    if(g_phase == phase::finished) {
-        return;
-    }
-
-    const auto hud_calls = counts(target_id::hud).calls;
-    if(hud_calls == 0) {
-        if(g_frames_without_hud < 120 && ++g_frames_without_hud == 120) {
-            log::writef(-1, "info", "d3d-probe", "frame={} no Do_GUI for 120 engine frames, last Present calls={}",
-                frame::count(), g_frame.present_calls);
-        }
-        return;
-    }
-    g_frames_without_hud = 0;
-
-    if(usable_device() == nullptr) {
-        if(!std::exchange(g_reported_unavailable_device, true)) {
-            log::writef(-1, "info", "d3d-probe", "frame={} Do_GUI={} waiting for a stable device",
-                frame::count(), hud_calls);
-        }
-        return;
-    }
-    g_reported_unavailable_device = false;
-
-    if(g_phase == phase::trace && g_trace_frames < k_trace_frames) {
-        log::writef(-1, "info", "d3d-probe",
-            "frame={} Do_GUI={} Present-channel={} road calls/draws={}/{} rocket calls/draws={}/{}",
-            frame::count(), hud_calls, g_frame.present_calls, counts(target_id::road).calls, counts(target_id::road).draws,
-            counts(target_id::rocket).calls, counts(target_id::rocket).draws);
-        ++g_trace_frames;
-    }
-
-    if(g_phase == phase::trace && g_trace_frames == k_trace_frames && clock::now() >= g_marker_until) {
-        g_phase = phase::baseline;
-    }
-    else if(g_phase == phase::baseline || g_phase == phase::scoped) {
-        record_timing();
-    }
+    g_in_engine_pass = false;
 }
 
 void on_device_ready() noexcept
 {
     g_device_ready = g_device != nullptr;
-    g_frame.device_changed = true;
+    g_device_changed = true;
+    ++g_device_epoch;
+    g_warned_draw_state = false;
     g_caps = {};
     if(g_device_ready) {
-        (void)g_device->GetDeviceCaps(&g_caps);
+        g_device->GetDeviceCaps(&g_caps);
     }
-
-    rearm();
-    log::writef(-1, "info", "d3d-probe", "device ready={} max_aniso={} filter_caps=0x{:08X} raster_caps=0x{:08X}",
-        static_cast<void*>(g_device), g_caps.MaxAnisotropy, g_caps.TextureFilterCaps, g_caps.RasterCaps);
 }
 
 void on_device_bind(IDirect3DDevice9* device, HWND) noexcept
@@ -590,18 +513,28 @@ void on_device_bind(IDirect3DDevice9* device, HWND) noexcept
     on_device_ready();
 }
 
+void after_reset() noexcept
+{
+    shader::device_reset();
+    on_device_ready();
+}
+
 void before_reset() noexcept
 {
+    tw::lua::api::tw_dx_end();
+    if(g_object_scope != nullptr) {
+        g_object_scope->restore();
+    }
     g_device_ready = false;
-    g_frame.device_changed = true;
-    log::writef(-1, "info", "d3d-probe", "frame={} reset begin device={}", frame::count(), static_cast<void*>(g_device));
+    g_device_changed = true;
+    ++g_device_epoch;
 }
 
 void on_device_unbind() noexcept
 {
+    before_reset();
+    shader::unbind_device();
     g_device = nullptr;
-    g_device_ready = false;
-    g_frame.device_changed = true;
 }
 } // namespace
 
@@ -609,55 +542,355 @@ namespace tw::lua::d3d
 {
 void initialize() noexcept
 {
-    if(g_enabled || !log::is_open()) {
+    if(g_initialized) {
         return;
     }
 
-    const auto flag = tw::plugin::paths::config_file(L"lua-d3d-probe.flag");
-    std::error_code error;
-    if(flag.empty() || !std::filesystem::is_regular_file(flag, error)) {
-        return;
-    }
-
-    g_enabled = true;
-    g_group_revision.reset();
-    g_frames_without_hud = 0;
-    rearm();
+    g_initialized = true;
+    g_warned_missing_unload_hook = false;
 
     if(!g_registered) {
-        // The frame/present/group subscriber lists are wired once during startup.
         tw::engine::control::subscribe_pre(&begin_frame);
         tw::engine::control::subscribe_post(&end_frame);
         groups::subscribe_unloading(&on_group_unloading);
-        tw::framework::present_channel::subscribe(&on_present, nullptr);
         g_registered = true;
     }
 
     d3d9::attach_device_bind_listener(&on_device_bind, &on_device_unbind);
-    d3d9::attach_device_reset_listener(&before_reset, &on_device_ready);
-    d3d9::attach_draw_probe(&probe_draw);
-    log::write(-1, "info", "d3d-probe", "enabled; 4294967295 denotes an unreadable state");
+    d3d9::attach_device_reset_listener(&before_reset, &after_reset);
 }
 
 void shutdown() noexcept
 {
-    if(!g_enabled) {
+    if(!g_initialized) {
         return;
     }
 
-    g_enabled = false;
-    g_in_frame = false;
-    for(target& item : g_targets) {
-        if(item.channel != nullptr) {
-            shim::unsubscribe(item.channel, &item);
-        }
-        item.channel = nullptr;
-        item.group = nullptr;
+    g_listening = false;
+    g_initialized = false;
+    g_in_engine_pass = false;
+    detach_hud();
+    for(const auto& object : g_objects) {
+        shim::unsubscribe(object->channel, object.get());
     }
+    g_objects.clear();
+    object_data::request(nullptr);
 
-    d3d9::attach_draw_probe(nullptr);
-    d3d9::detach_device_reset_listener(&before_reset, &on_device_ready);
+    d3d9::detach_device_reset_listener(&before_reset, &after_reset);
     d3d9::detach_device_bind_listener(&on_device_bind, &on_device_unbind);
     on_device_unbind();
+    shader::clear();
+}
+
+bool dispatching() noexcept
+{
+    return g_context != nullptr;
+}
+
+bool is_object(A3d_Channel* channel, int api_version) noexcept
+{
+    return tw::engine::channels::is_concrete(channel)
+        // ImportObject's CallChannel also hands its normal surfaces to Surface::Draw*.
+        && (tw::engine::channel_kind::is_type(channel, k_object)
+            || (api_version >= k_direct3d_import_object_api && tw::engine::channel_kind::is_type(channel, k_import_object)))
+        && tw::engine::vtable::slot_is_code(channel, sizeof(void*));
+}
+
+bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::uint64_t order) noexcept
+{
+    const auto generation = groups::generation_of(group);
+    auto at = find_object(channel);
+    if(at != g_objects.end() && ((*at)->group != group || (*at)->generation != generation)) {
+        shim::unsubscribe(channel, at->get());
+        g_objects.erase(at);
+        if(g_objects.empty()) {
+            object_data::request(nullptr);
+        }
+        at = g_objects.end();
+    }
+    if(at == g_objects.end()) {
+        auto binding = std::make_unique<object_binding>(channel, group, generation, std::make_shared<std::vector<draw_subscriber>>());
+        if(!shim::subscribe_wrapper(channel, group, &wrap_object, binding.get())) {
+            return false;
+        }
+        at = g_objects.insert(g_objects.end(), std::move(binding));
+        object_data::request(&wrap_stream);
+    }
+    auto& subscribers = edit_subscribers(**at);
+    subscribers.insert(std::ranges::upper_bound(subscribers, order, {}, &draw_subscriber::order), { id, order });
+    return true;
+}
+
+void unsubscribe_draw(A3d_Channel* channel, int id) noexcept
+{
+    const auto at = find_object(channel);
+    if(at == g_objects.end()) {
+        return;
+    }
+    auto& subscribers = edit_subscribers(**at);
+    std::erase_if(subscribers, [id](const draw_subscriber& item) { return item.id == id; });
+    if(subscribers.empty()) {
+        shim::unsubscribe(channel, at->get());
+        g_objects.erase(at);
+        if(g_objects.empty()) {
+            object_data::request(nullptr);
+        }
+    }
+}
+
+void reorder_draw(A3d_Channel* channel, int id, std::uint64_t order) noexcept
+{
+    if(const auto at = find_object(channel); at != g_objects.end()) {
+        auto& subscribers = edit_subscribers(**at);
+        if(const auto item = std::ranges::find(subscribers, id, &draw_subscriber::id); item != subscribers.end()) {
+            item->order = order;
+            std::ranges::sort(subscribers, {}, &draw_subscriber::order);
+        }
+    }
 }
 } // namespace tw::lua::d3d
+
+namespace
+{
+bool valid_token(std::uint64_t token) noexcept
+{
+    return g_context != nullptr && token != 0 && token == g_context->token && usable_device() == g_context->device
+        && tw::lua::sched::current_owner() == g_context->owner;
+}
+
+d3d9::state_scope* scope_for(std::uint64_t token) noexcept
+{
+    return valid_token(token) && g_context->scope ? &*g_context->scope : nullptr;
+}
+
+HRESULT queue_sampler(DWORD sampler, DWORD state, DWORD value) noexcept
+{
+    if(state == D3DSAMP_MAXANISOTROPY) {
+        if(value == 0 || value > g_caps.MaxAnisotropy) {
+            return E_INVALIDARG;
+        }
+    }
+    else if(state == D3DSAMP_MINFILTER || state == D3DSAMP_MAGFILTER) {
+        if(value < D3DTEXF_POINT || value > D3DTEXF_ANISOTROPIC) {
+            return E_INVALIDARG;
+        }
+        if(value == D3DTEXF_ANISOTROPIC) {
+            const DWORD needed = state == D3DSAMP_MINFILTER ? D3DPTFILTERCAPS_MINFANISOTROPIC : D3DPTFILTERCAPS_MAGFANISOTROPIC;
+            if((g_caps.TextureFilterCaps & needed) == 0) {
+                return D3DERR_NOTAVAILABLE;
+            }
+        }
+    }
+    else if(state == D3DSAMP_MIPFILTER) {
+        if(value > D3DTEXF_LINEAR) {
+            return E_INVALIDARG;
+        }
+    }
+    else {
+        return E_NOTIMPL;
+    }
+
+    g_context->pending.set(sampler, static_cast<D3DSAMPLERSTATETYPE>(state), value);
+    return D3D_OK;
+}
+} // namespace
+
+namespace tw::lua::api
+{
+int tw_dx_access(int owner) noexcept
+{
+    if(owner < 0 || (owner != vm::loading_owner() && owner != sched::current_owner())) {
+        return 0;
+    }
+
+    const script* const entry = registry::find(owner);
+    return entry != nullptr && entry->enabled && entry->api >= k_direct3d_frame_api
+        && entry->requires_direct3d();
+}
+
+int tw_dx_object_access(int owner) noexcept
+{
+    return tw_dx_access(owner) && registry::find(owner)->api >= k_direct3d_object_api;
+}
+
+void tw_dx_listening(int listening) noexcept
+{
+    g_listening = listening != 0;
+}
+
+std::uint64_t tw_dx_begin() noexcept
+{
+    const int owner = sched::current_owner();
+    if(g_context == nullptr || g_context->token != 0 || usable_device() != g_context->device || !tw_dx_access(owner)) {
+        return 0;
+    }
+
+    if(g_context->object_settings == nullptr) {
+        g_context->scope.emplace(g_context->device);
+    }
+    g_context->owner = owner;
+    g_context->token = ++g_last_token;
+    return g_context->token;
+}
+
+void tw_dx_end() noexcept
+{
+    if(g_context != nullptr) {
+        close_callback(*g_context);
+    }
+}
+
+void tw_dx_finish_draw(int keep) noexcept
+{
+    if(keep && g_context != nullptr && g_context->object_settings != nullptr
+        && g_context->token != 0 && usable_device() == g_context->device) {
+        g_context->object_settings->merge(g_context->pending);
+    }
+}
+
+HRESULT tw_dx_render_state(std::uint64_t token, DWORD state, DWORD value) noexcept
+{
+    if(!valid_token(token)) {
+        return E_HANDLE;
+    }
+    if(g_context->object_settings != nullptr) {
+        if(state != D3DRS_FILLMODE) {
+            return E_NOTIMPL;
+        }
+        if(value != D3DFILL_WIREFRAME && value != D3DFILL_SOLID) {
+            return E_INVALIDARG;
+        }
+        g_context->pending.set(k_render_slot, state, value);
+        return D3D_OK;
+    }
+    if(state > D3DRS_BLENDOPALPHA) {
+        return E_INVALIDARG;
+    }
+
+    return g_context->scope->render_state(static_cast<D3DRENDERSTATETYPE>(state), value);
+}
+
+HRESULT tw_dx_sampler_state(std::uint64_t token, DWORD sampler, DWORD state, DWORD value) noexcept
+{
+    if(!valid_token(token)) {
+        return E_HANDLE;
+    }
+    if(sampler >= k_pixel_samplers || state > D3DSAMP_DMAPOFFSET) {
+        return E_INVALIDARG;
+    }
+
+    if(g_context->object_settings != nullptr) {
+        return queue_sampler(sampler, state, value);
+    }
+    return g_context->scope->sampler_state(sampler, static_cast<D3DSAMPLERSTATETYPE>(state), value);
+}
+
+DWORD tw_dx_max_anisotropy(std::uint64_t token) noexcept
+{
+    if(!valid_token(token)) {
+        return 0;
+    }
+    return (g_caps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC) != 0 ? std::max<DWORD>(1, g_caps.MaxAnisotropy) : 1;
+}
+
+HRESULT tw_dx_shader(std::uint64_t token, int id) noexcept
+{
+    if(!valid_token(token)) {
+        return E_HANDLE;
+    }
+    shader::binding binding;
+    const HRESULT result = shader::prepare(g_context->owner, id, g_context->device, binding);
+    if(FAILED(result)) {
+        return result;
+    }
+
+    if(g_context->object_settings != nullptr) {
+        auto& pending = g_context->pending.shader_state().binding;
+        if(binding.vertex) {
+            pending.vertex = std::move(binding.vertex);
+        }
+        else {
+            pending.pixel = std::move(binding.pixel);
+        }
+        return D3D_OK;
+    }
+
+    auto& scope = *g_context->scope;
+    if(binding.vertex) {
+        scope.vertex_shader(binding.vertex.get());
+        g_context->bound_shaders.vertex = std::move(binding.vertex);
+    }
+    else {
+        scope.pixel_shader(binding.pixel.get());
+        g_context->bound_shaders.pixel = std::move(binding.pixel);
+    }
+    return scope.complete() ? D3D_OK : E_FAIL;
+}
+
+HRESULT tw_dx_shader_constants(std::uint64_t token, int vertex, UINT first, const float* values, UINT count) noexcept
+{
+    if(!valid_token(token) || registry::find(g_context->owner)->api < k_direct3d_shader_api) {
+        return E_HANDLE;
+    }
+
+    const UINT pixel_limit = D3DSHADER_VERSION_MAJOR(g_caps.PixelShaderVersion) >= 3 ? k_pixel_registers
+        : D3DSHADER_VERSION_MAJOR(g_caps.PixelShaderVersion) >= 2 ? 32u : 0u;
+    const UINT limit = vertex != 0 ? std::min<UINT>(g_caps.MaxVertexShaderConst, k_vertex_registers) : pixel_limit;
+    if(values == nullptr || count == 0 || first >= limit || count > limit - first) {
+        return E_INVALIDARG;
+    }
+
+    const std::span<const float> data { values, count * 4 };
+    if(g_context->object_settings != nullptr) {
+        auto& pending = g_context->pending.shader_state();
+        if(vertex != 0) {
+            pending.vs.set(first, data);
+        }
+        else {
+            pending.ps.set(first, data);
+        }
+        return D3D_OK;
+    }
+
+    auto& scope = *g_context->scope;
+    if(vertex != 0) {
+        scope.vertex_constants(first, data);
+    }
+    else {
+        scope.pixel_constants(first, data);
+    }
+    return scope.complete() ? D3D_OK : E_FAIL;
+}
+
+HRESULT tw_dx_diffuse(std::uint64_t token) noexcept
+{
+    if(valid_token(token) && g_context->object_settings != nullptr) {
+        return E_NOTIMPL;
+    }
+    auto* const scope = scope_for(token);
+    if(scope == nullptr) {
+        return E_HANDLE;
+    }
+
+    use_diffuse(*scope);
+    g_context->diffuse = scope->complete();
+    return g_context->diffuse ? D3D_OK : E_FAIL;
+}
+
+HRESULT tw_dx_draw_up(std::uint64_t token, DWORD primitive, UINT count, const void* vertices) noexcept
+{
+    if(valid_token(token) && g_context->object_settings != nullptr) {
+        return E_NOTIMPL;
+    }
+    auto* const scope = scope_for(token);
+    if(scope == nullptr) {
+        return E_HANDLE;
+    }
+    if(!scope->complete() || !g_context->diffuse || vertices == nullptr || count == 0
+        || primitive < D3DPT_POINTLIST || primitive > D3DPT_TRIANGLEFAN) {
+        return D3DERR_INVALIDCALL;
+    }
+
+    return draw_up(g_context->device, static_cast<D3DPRIMITIVETYPE>(primitive), count, vertices);
+}
+} // namespace tw::lua::api

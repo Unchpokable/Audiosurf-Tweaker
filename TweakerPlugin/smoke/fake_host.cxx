@@ -8,7 +8,7 @@
 
 #include "ui/overlay_state.hxx"
 #include "ui/qp/qp_wire.hxx"
-#include "ui/wire_text.hxx"
+#include "framework/wire_text.hxx"
 
 namespace
 {
@@ -101,7 +101,7 @@ void smoke_feed(const std::string& payload)
 // becomes an encoded space rather than nothing at all.
 std::string smoke_text(const std::string& value)
 {
-    const std::string encoded = tw::ui::wire::percent_encode(value);
+    const std::string encoded = tw::framework::wire::percent_encode(value);
     return encoded.empty() ? "%20" : encoded;
 }
 

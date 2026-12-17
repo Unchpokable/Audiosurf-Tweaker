@@ -28,6 +28,7 @@ namespace TweakerLuaLinker.Linking
 
         private readonly ApiDescription _api;
         private readonly int _targetApi;
+        private readonly IReadOnlyList<string> _requirements;
         private readonly DiagnosticBag _bag;
 
         // The script's environment is shared by every module (it is one script once bundled), so a
@@ -37,16 +38,17 @@ namespace TweakerLuaLinker.Linking
         // Once per name for the project-wide warnings: fifty uses of one unknown global are one mistake.
         private readonly HashSet<string> _reported = new(StringComparer.Ordinal);
 
-        private ApiChecker(ApiDescription api, int targetApi, DiagnosticBag bag)
+        private ApiChecker(ApiDescription api, int targetApi, IReadOnlyList<string> requirements, DiagnosticBag bag)
         {
             _api = api;
             _targetApi = targetApi;
+            _requirements = requirements;
             _bag = bag;
         }
 
-        public static void Check(IReadOnlyList<Module> modules, ApiDescription api, int targetApi, DiagnosticBag bag)
+        public static void Check(IReadOnlyList<Module> modules, ApiDescription api, int targetApi, IReadOnlyList<string> requirements, DiagnosticBag bag)
         {
-            var checker = new ApiChecker(api, targetApi, bag);
+            var checker = new ApiChecker(api, targetApi, requirements, bag);
             var parsed = modules.Where(m => m.Parsed).ToList();
 
             foreach (var module in parsed)
@@ -157,6 +159,14 @@ namespace TweakerLuaLinker.Linking
                     return;
                 }
 
+                if (entry.Requires is { } requirement && (!_requirements.Contains(requirement) || entry.Since > _targetApi))
+                {
+                    if (_reported.Add("capability:" + next))
+                        Report(DiagnosticCodes.ApiCapability, module, use.Node,
+                            $"'{next}' requires \"requires\": [\"{requirement}\"] and \"api\": {entry.Since} or higher");
+                    return;
+                }
+
                 if (use.Chain[0] == Tw && entry.Since > _targetApi)
                 {
                     Report(DiagnosticCodes.NewerThanTarget, module, use.Node,
@@ -216,10 +226,24 @@ namespace TweakerLuaLinker.Linking
                     {
                         var chain = new List<string> { identifier.Name };
                         ExpressionSyntax top = identifier;
-                        while (top.Parent is MemberAccessExpressionSyntax member && member.Expression == top)
+                        while (true)
                         {
-                            chain.Add(member.MemberName.Text);
-                            top = member;
+                            if (top.Parent is MemberAccessExpressionSyntax member && member.Expression == top)
+                            {
+                                chain.Add(member.MemberName.Text);
+                                top = member;
+                            }
+                            else if (chain[0] == Tw && top.Parent is ElementAccessExpressionSyntax element
+                                     && element.Expression == top && element.KeyExpression is LiteralExpressionSyntax literal
+                                     && literal.Token.Value is string field)
+                            {
+                                chain.Add(field);
+                                top = element;
+                            }
+                            else
+                            {
+                                break;
+                            }
                         }
                         var write = top.Parent is AssignmentStatementSyntax assignment && assignment.Variables.Contains(top);
                         yield return new Use(chain, write, identifier);
