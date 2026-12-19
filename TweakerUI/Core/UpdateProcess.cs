@@ -12,6 +12,7 @@ namespace TweakerUI.Core
     {
         private const string WorkerArgument = "--apply-update";
         private const string InvalidWorkerInvocation = "The update worker must be started by Tweaker.";
+        private static readonly TimeSpan HandoffTimeout = TimeSpan.FromSeconds(15);
 
         internal static bool TryRunWorker(string[] args)
         {
@@ -39,7 +40,7 @@ namespace TweakerUI.Core
 
                 while (!SingleInstanceGuard.TryAcquire())
                 {
-                    if (timer.Elapsed > TimeSpan.FromSeconds(15))
+                    if (timer.Elapsed > HandoffTimeout)
                         throw new IOException("The update could not acquire the Tweaker instance lock.");
 
                     Thread.Sleep(100);
@@ -50,7 +51,9 @@ namespace TweakerUI.Core
                     if (!service.HasPendingUpdate)
                         return true;
 
-                    using var installLock = service.AcquireInstallLock();
+                    // The closing UI releases the lock before its window shuts down; give the old
+                    // process time to let go of it before treating a busy file as a failed update.
+                    using var installLock = service.AcquireInstallLock(HandoffTimeout);
 
                     service.ApplyOrRecover();
                 }

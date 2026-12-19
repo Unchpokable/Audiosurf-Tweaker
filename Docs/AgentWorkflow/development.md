@@ -44,6 +44,9 @@ Managed: .NET 10, UI — Windows TFM; LegacyDataConverter — net481. Натив
 ImGui, Detours и LuaJIT — сабмодули; Quest3D SDK — приватный сабмодуль или
 локальная копия (см. `Tools/ReleaseChannel/README.md`). LunaSVG/plutovg
 подтягиваются FetchContent; первый configure под каждый генератор требует сети.
+`Quest3D-SDK` помечен `update = none`, поэтому локальный клон с доступом к
+приватному репозиторию инициализирует его явно:
+`git -c submodule.TweakerPlugin/Quest3D-SDK.update=checkout submodule update --init -- TweakerPlugin/Quest3D-SDK`.
 `fxc` ищется в SDK/dev-окружении; можно задать `TWEAKER_FXC`. SDK и бинарники
 игры не добавляй в публичный Git. Редакторские tasks и старый GitHub workflow
 не являются эталоном: workflow требует отдельного аудита.
