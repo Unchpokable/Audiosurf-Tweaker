@@ -516,6 +516,7 @@ void unload(int owner) noexcept
 
     tw::lua::api::unsubscribe_owner(owner);
     tw::lua::shader::drop_owner(owner);
+    tw::lua::d3d::drop_owner(owner);
 
     // What is left hooked once this script's subscriptions are gone - all of it other scripts'. Printed so that
     // "every script off, channels still hooked" is something the player's own log shows.

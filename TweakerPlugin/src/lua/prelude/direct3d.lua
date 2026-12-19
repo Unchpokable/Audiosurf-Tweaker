@@ -46,9 +46,9 @@ local function declare_types()
     matrix_type = ffi.typeof("D3DMATRIX[1]")
 end
 
-local function uint(value, label, limit)
+local function uint(value, label, limit, error_level)
     if type(value) ~= "number" or value < 0 or value > limit or value ~= math.floor(value) then
-        error(label .. " must be an integer in [0, " .. limit .. "]", 3)
+        error(label .. " must be an integer in [0, " .. limit .. "]", error_level or 3)
     end
     return value
 end
@@ -68,7 +68,9 @@ local constants = {
     TA_DIFFUSE = 0, TA_TEXTURE = 2,
     CULL_NONE = 1, FILL_WIREFRAME = 2, FILL_SOLID = 3, COLORWRITE_RGBA = 15,
     MAGFILTER = 5, MINFILTER = 6, MIPFILTER = 7, MAXANISOTROPY = 10,
-    FILTER_POINT = 1, FILTER_LINEAR = 2, FILTER_ANISOTROPIC = 3,
+    ADDRESSU = 1, ADDRESSV = 2, ADDRESS_CLAMP = 3,
+    FILTER_NONE = 0, FILTER_POINT = 1, FILTER_LINEAR = 2, FILTER_ANISOTROPIC = 3,
+    FMT_A8R8G8B8 = 21, FMT_X8R8G8B8 = 22,
     TRIANGLELIST = 4, TRIANGLESTRIP = 5,
     TRANSFORM_WORLD = 256, TRANSFORM_VIEW = 2, TRANSFORM_PROJECTION = 3,
 }
@@ -79,6 +81,51 @@ local state_metatable = { __index = methods, __metatable = false }
 local U32 = 4294967295
 -- Matches d3d_pass::kind. -1 denotes a callback without geometry context.
 local render_passes = { [0] = "unknown", "main", "radial", "reflection", "bloom" }
+
+local render_targets = setmetatable({}, { __mode = "k" })
+local target_methods = {}
+local target_metatable = { __index = target_methods, __metatable = false }
+local formats = { rgba8 = constants.FMT_A8R8G8B8, rgbx8 = constants.FMT_X8R8G8B8 }
+local target_errors = {
+    [-1] = "render targets require approved Direct3D API 10 and creation outside render callbacks",
+    [-2] = "invalid render target size or format",
+    [-3] = "render target handle limit reached",
+}
+
+local function owned_target(handle, owner)
+    local target = render_targets[handle]
+    if target == nil or target.owner ~= owner then
+        error("expected this script's RenderTarget", 3)
+    end
+    return target
+end
+
+local function create_render_target(options)
+    if type(options) ~= "table" then error("expected render target options", 2) end
+    local format = formats[options.format or "rgba8"]
+    if format == nil then error("options.format must be rgba8 or rgbx8", 2) end
+    local width, height, scale = 0, 0, 0
+    if options.scale ~= nil then
+        if options.width ~= nil or options.height ~= nil then error("use scale or width and height", 2) end
+        scale = uint(options.scale, "scale", 100)
+        if scale == 0 then error("scale must be at least 1 percent", 2) end
+    else
+        width = uint(options.width, "width", 8192)
+        height = uint(options.height, "height", 8192)
+        if width == 0 or height == 0 then error("width and height must be positive", 2) end
+    end
+    local owner = caller_owner()
+    local id = C.tw_dx_target_create(owner, width, height, scale, format)
+    if id < 0 then return nil, target_errors[id] end
+    local handle = setmetatable({}, target_metatable)
+    render_targets[handle] = { owner = owner, id = id }
+    return handle
+end
+
+function target_methods:release()
+    local target = owned_target(self, caller_owner())
+    return C.tw_dx_target_release(target.owner, target.id) ~= 0
+end
 
 local jobs = setmetatable({}, { __mode = "k" })
 local job_methods = {}
@@ -148,6 +195,24 @@ function methods:shader(job)
     return C.tw_dx_shader(tokens[self] or 0, owned_job(job, caller_owner()).id)
 end
 
+local function pack_constants(first, values)
+    first = uint(first, "first register", 255, 4)
+    local count = type(values) == "table" and #values or 0
+    if count == 0 or count % 4 ~= 0 or first + count / 4 > 256 then
+        error("values must contain complete float4 registers within the D3D9 register range", 3)
+    end
+
+    local data = ffi.new("float[?]", count)
+    for i = 1, count do
+        local value = values[i]
+        if type(value) ~= "number" or value ~= value or math.abs(value) > 3.402823466e38 then
+            error("values must be finite float32 numbers", 3)
+        end
+        data[i - 1] = value
+    end
+    return first, data, count / 4
+end
+
 function methods:shader_constants(stage, first, values)
     local vertex
     if stage == "vertex" then
@@ -157,21 +222,29 @@ function methods:shader_constants(stage, first, values)
     else
         error("stage must be vertex or pixel", 2)
     end
-    first = uint(first, "first register", 255)
-    local count = type(values) == "table" and #values or 0
-    if count == 0 or count % 4 ~= 0 or first + count / 4 > 256 then
-        error("values must contain complete float4 registers within the D3D9 register range", 2)
-    end
+    local register, data, count = pack_constants(first, values)
+    return C.tw_dx_shader_constants(tokens[self] or 0, vertex, register, data, count)
+end
 
-    local data = ffi.new("float[?]", count)
-    for i = 1, count do
-        local value = values[i]
-        if type(value) ~= "number" or value ~= value or math.abs(value) > 3.402823466e38 then
-            error("values must be finite float32 numbers", 2)
-        end
-        data[i - 1] = value
+local function optional_constants(block)
+    if block == nil then return 0, nil, 0 end
+    if type(block) ~= "table" then error("expected a shader constant block with first and values", 3) end
+    return pack_constants(block.first, block.values)
+end
+
+function methods:shader_pair(vertex, pixel, options)
+    local owner = caller_owner()
+    local vertex_id = owned_job(vertex, owner).id
+    local pixel_id = owned_job(pixel, owner).id
+    if options ~= nil and type(options) ~= "table" then error("expected shader pair options", 2) end
+    local transform_first = -1
+    if options and options.transforms ~= nil then
+        transform_first = uint(options.transforms, "first transform register", 255)
     end
-    return C.tw_dx_shader_constants(tokens[self] or 0, vertex, first, data, count / 4)
+    local vertex_first, vertex_values, vertex_count = optional_constants(options and options.vertex)
+    local pixel_first, pixel_values, pixel_count = optional_constants(options and options.pixel)
+    return C.tw_dx_shader_pair(tokens[self] or 0, vertex_id, pixel_id, transform_first,
+        vertex_first, vertex_values, vertex_count, pixel_first, pixel_values, pixel_count)
 end
 
 function methods:render_state(state, value)
@@ -200,6 +273,59 @@ function methods:texture_stage(stage)
         alpha_op = tonumber(values[3]),
         texture_bound = values[4] ~= 0,
     }
+end
+
+function methods:target_info()
+    local values = ffi.new("uint32_t[6]")
+    local result = C.tw_dx_target_info(tokens[self] or 0, values)
+    if result ~= 0 then return nil, result end
+    local multisample = tonumber(values[3])
+    return {
+        width = tonumber(values[0]), height = tonumber(values[1]), format = tonumber(values[2]),
+        multisample_type = multisample, multisample_quality = tonumber(values[4]),
+        samples = multisample == 0 and 1 or (multisample > 1 and multisample or nil),
+        depth = values[5] ~= 0,
+    }
+end
+
+function methods:capture_mask(target, depth)
+    local id = owned_target(target, caller_owner()).id
+    if depth ~= nil and depth ~= "scene" and depth ~= "none" then error("depth must be scene or none", 2) end
+    return C.tw_dx_capture_mask(tokens[self] or 0, id, depth == "none" and 0 or 1)
+end
+
+function methods:mask_info(target)
+    local id = owned_target(target, caller_owner()).id
+    local values = ffi.new("uint32_t[3]")
+    local result = C.tw_dx_mask_info(tokens[self] or 0, id, values)
+    if result ~= 0 then return nil, result end
+    return { width = tonumber(values[0]), height = tonumber(values[1]), draws = tonumber(values[2]) }
+end
+
+function methods:with_target(target, fn, depth)
+    local id = owned_target(target, caller_owner()).id
+    if type(fn) ~= "function" then error("expected a render pass function", 2) end
+    if depth ~= nil and depth ~= "none" and depth ~= "scene" then error("depth must be none or scene", 2) end
+    local token = tokens[self] or 0
+    local result = C.tw_dx_target_begin(token, id, depth == "scene" and 1 or 0)
+    if result ~= 0 then return result end
+    local ok, err = xpcall(fn, S.traceback, self)
+    C.tw_dx_target_end(token)
+    if not ok then error(err, 0) end
+    return 0
+end
+
+function methods:clear_target(color)
+    return C.tw_dx_target_clear(tokens[self] or 0, uint(color, "ARGB color", U32))
+end
+
+function methods:bind_texture(sampler, target)
+    local id = target == nil and 0 or owned_target(target, caller_owner()).id
+    return C.tw_dx_bind_texture(tokens[self] or 0, uint(sampler, "sampler", 15), id)
+end
+
+function methods:draw_fullscreen()
+    return C.tw_dx_draw_fullscreen(tokens[self] or 0)
 end
 
 function methods:sampler_state(sampler, state, value)
@@ -314,6 +440,7 @@ function S.make_dx_tw()
             object3d_ch = object3d_ch,
             compile_shader = compile_shader,
             compile_shader_file = compile_shader_file,
+            create_render_target = create_render_target,
             structs = { viewport = viewport, vertices = vertices, dword = dword, matrix = matrix },
             constants = values,
         },
@@ -336,17 +463,27 @@ end
 S.handle_types.StateStack = methods
 S.handle_types.Object3DChannel = object_methods
 S.handle_types.ShaderJob = job_methods
+S.handle_types.RenderTarget = target_methods
 S.constructors["dx.object3d_ch"] = "Object3DChannel"
 S.constructors["dx.compile_shader"] = "ShaderJob"
 S.constructors["dx.compile_shader_file"] = "ShaderJob"
+S.constructors["dx.create_render_target"] = "RenderTarget"
 S.api_param_types = {
     ["tw.dx.on_frame"] = { fn = "fun(device: any, state: tw.StateStack)" },
     ["tw.dx.object3d_ch"] = { group = "string", name_or_index = "string|integer" },
     ["tw.dx.compile_shader"] = { source = "string", options = "{ profile: 'ps_3_0'|'vs_3_0'|'ps_2_0' }" },
     ["tw.dx.compile_shader_file"] = { name = "string", options = "{ profile: 'ps_3_0'|'vs_3_0'|'ps_2_0' }" },
+    ["tw.dx.create_render_target"] = { options = "{ width: integer?, height: integer?, scale: integer?, format: 'rgba8'|'rgbx8'|nil }" },
     ["Object3DChannel:on_draw"] = { fn = "fun(device: any, state: tw.StateStack)" },
     ["Object3DChannel:on_geometry"] = { fn = "fun(device: any, state: tw.StateStack)" },
     ["StateStack:texture_stage"] = { stage = "integer" },
     ["StateStack:shader"] = { job = "tw.ShaderJob" },
     ["StateStack:shader_constants"] = { stage = "'vertex'|'pixel'", first = "integer", values = "number[]" },
+    ["StateStack:shader_pair"] = { vertex = "tw.ShaderJob", pixel = "tw.ShaderJob",
+        options = "{ transforms: integer?, vertex: { first: integer, values: number[] }?, pixel: { first: integer, values: number[] }? }|nil" },
+    ["StateStack:with_target"] = { target = "tw.RenderTarget", fn = "fun(state: tw.StateStack)", depth = "'none'|'scene'|nil" },
+    ["StateStack:capture_mask"] = { target = "tw.RenderTarget", depth = "'scene'|'none'|nil" },
+    ["StateStack:mask_info"] = { target = "tw.RenderTarget" },
+    ["StateStack:clear_target"] = { color = "integer" },
+    ["StateStack:bind_texture"] = { sampler = "integer", target = "tw.RenderTarget|nil" },
 }

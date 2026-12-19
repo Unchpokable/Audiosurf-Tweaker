@@ -9,6 +9,7 @@ target_sources(TweakerPlugin PRIVATE
     lua_host.cxx
     lua_d3d.cxx
     lua_d3d_pass.cxx
+    lua_d3d_target.cxx
     lua_shader.cxx
     lua_hud_space.cxx
     lua_vm.cxx

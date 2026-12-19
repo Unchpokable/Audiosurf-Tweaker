@@ -86,6 +86,42 @@ void collect(job& entry)
     std::memcpy(entry.words.data(), result->bytecode.data(), result->bytecode.size());
     entry.state = status::ready;
 }
+
+HRESULT upload(job& entry, IDirect3DDevice9* device, tw::lua::shader::binding& result) noexcept
+{
+    if(entry.state != status::ready) {
+        return entry.state == status::pending ? E_PENDING : E_FAIL;
+    }
+
+    if(!entry.upload.has_value()) {
+        const auto release = [](auto* shader) {
+            if(shader != nullptr) {
+                shader->Release();
+            }
+        };
+        try {
+            if(entry.profile == hlsl::profile::vertex_3) {
+                IDirect3DVertexShader9* shader = nullptr;
+                entry.upload = device->CreateVertexShader(entry.words.data(), &shader);
+                if(SUCCEEDED(*entry.upload)) {
+                    entry.shader.vertex = { shader, release };
+                }
+            }
+            else {
+                IDirect3DPixelShader9* shader = nullptr;
+                entry.upload = device->CreatePixelShader(entry.words.data(), &shader);
+                if(SUCCEEDED(*entry.upload)) {
+                    entry.shader.pixel = { shader, release };
+                }
+            }
+        }
+        catch(const std::bad_alloc&) {
+            entry.upload = E_OUTOFMEMORY;
+        }
+    }
+    result = entry.shader;
+    return *entry.upload;
+}
 } // namespace
 
 namespace tw::lua::shader
@@ -130,40 +166,40 @@ void device_reset() noexcept
 
 HRESULT prepare(int owner, int id, IDirect3DDevice9* device, binding& result) noexcept
 {
-    auto* entry = has_access(owner) ? find(owner, id) : nullptr;
-    if(entry == nullptr) {
+    auto* const entry = has_access(owner) ? find(owner, id) : nullptr;
+    return entry != nullptr ? upload(*entry, device, result) : E_HANDLE;
+}
+
+HRESULT prepare_pair(int owner, int vertex_id, int pixel_id, IDirect3DDevice9* device, binding& result) noexcept
+{
+    if(!has_access(owner)) {
         return E_HANDLE;
     }
-    if(entry->state != status::ready) {
-        return entry->state == status::pending ? E_PENDING : E_FAIL;
+    auto* const vertex = find(owner, vertex_id);
+    auto* const pixel = find(owner, pixel_id);
+    if(vertex == nullptr || pixel == nullptr) {
+        return E_HANDLE;
+    }
+    if(vertex->profile != hlsl::profile::vertex_3 || pixel->profile != hlsl::profile::pixel_3) {
+        return E_INVALIDARG;
     }
 
-    if(!entry->upload.has_value()) {
-        const auto release = [](auto* shader) {
-            shader->Release();
-        };
-        try {
-            if(entry->profile == hlsl::profile::vertex_3) {
-                IDirect3DVertexShader9* shader = nullptr;
-                entry->upload = device->CreateVertexShader(entry->words.data(), &shader);
-                if(SUCCEEDED(*entry->upload)) {
-                    entry->shader.vertex = { shader, release };
-                }
-            }
-            else {
-                IDirect3DPixelShader9* shader = nullptr;
-                entry->upload = device->CreatePixelShader(entry->words.data(), &shader);
-                if(SUCCEEDED(*entry->upload)) {
-                    entry->shader.pixel = { shader, release };
-                }
-            }
-        }
-        catch(const std::bad_alloc&) {
-            entry->upload = E_OUTOFMEMORY;
-        }
+    binding vs;
+    const HRESULT vertex_result = upload(*vertex, device, vs);
+    if(FAILED(vertex_result)) {
+        return vertex_result;
     }
-    result = entry->shader;
-    return *entry->upload;
+    binding ps;
+    const HRESULT pixel_result = upload(*pixel, device, ps);
+    if(FAILED(pixel_result)) {
+        return pixel_result;
+    }
+    if(vs.vertex == nullptr || ps.pixel == nullptr) {
+        return E_FAIL;
+    }
+
+    result = { std::move(vs.vertex), std::move(ps.pixel) };
+    return D3D_OK;
 }
 } // namespace tw::lua::shader
 

@@ -473,6 +473,16 @@ function ParagraphHandle:show(on) end
 ---@return tw.ParagraphHandle
 function ParagraphHandle:tooltip(text) end
 
+---@class tw.RenderTarget
+local RenderTarget = {}
+
+---API 10. Releases the underlying allocation and invalidates the handle. Returns true on success and
+---false if already released or called in a render callback. Script disable, reload, and unload release
+---all of the script's targets.
+---
+---`target:release()`
+function RenderTarget:release() end
+
 ---@class tw.SeparatorHandle
 local SeparatorHandle = {}
 
@@ -503,11 +513,50 @@ function ShaderJob:poll() end
 ---@class tw.StateStack
 local StateStack = {}
 
+---API 10, inside `tw.dx.on_frame`. Binds a script-owned target already allocated by `with_target` to
+---pixel sampler 0–15. Pass nil to unbind. Sampling the target currently being written is rejected.
+---Settings such as minification and addressing can be selected with `sampler_state`. The binding is
+---restored when the scope ends.
+---
+---`state:bind_texture(sampler, target)` → HRESULT
+---@param sampler integer
+---@param target tw.RenderTarget|nil
+function StateStack:bind_texture(sampler, target) end
+
+---API 10. From `object:on_geometry` in the recognized `main` pass, queues a white silhouette of the
+---game's indexed triangle draw into the script's target. The target must match the full size of the
+---active game target, for example `tw.dx.create_render_target { scale = 100 }`. The game draws first,
+---then the mask uses the same buffers and draw arguments while they are still bound. This supports
+---fixed-function `XYZ` geometry without alpha testing. A successful Lua callback can request up to
+---four distinct masks together with other callbacks on the same geometry. Drawing is skipped if the
+---game culls it.
+---
+---`state:capture_mask(target, depth)` → HRESULT
+---@param target tw.RenderTarget
+---@param depth 'scene'|'none'|nil
+function StateStack:capture_mask(target, depth) end
+
+---API 10, inside `with_target`. Clears just the color of the script's current target to a packed
+---`0xAARRGGBB` value. The game's target and depth are never cleared by this method.
+---
+---`state:clear_target(color)` → HRESULT
+---@param color integer
+function StateStack:clear_target(color) end
+
 ---Temporarily switches to fixed-function rendering for pretransformed diffuse vertices. It saves the
 ---shader bindings, vertex declaration and touched texture-stage state. Returns 0 on success.
 ---
 ---`state:diffuse()`
 function StateStack:diffuse() end
+
+---API 10, inside `tw.dx.on_frame`. Draws a quad over the current viewport with UVs from 0 to 1. Uses
+---the pixel shader selected by `state:shader` in the current scope, or a fixed-function copy from
+---sampler 0. Depth, stencil, alpha testing, scissor, fog and culling are disabled for the quad. Blend
+---and sampler settings come from the current scope. The helper restores its vertex input and other
+---temporary state before returning.
+---
+---`state:draw_fullscreen()` → HRESULT
+function StateStack:draw_fullscreen() end
 
 ---Draws a triangle list or strip from a `tw.dx.structs.vertices` array after `state:diffuse()`.
 ---`count` is the number of primitives. Returns a signed HRESULT and restores stream 0.
@@ -521,6 +570,17 @@ function StateStack:draw_primitive_up(primitive, count, vertices) end
 ---
 ---`state:geometry()` → string, integer or nil
 function StateStack:geometry() end
+
+---API 10, inside `tw.dx.on_frame` before opening a `with_target` pass. Returns `width`, `height`, and
+---`draws` for a mask captured this frame whose dimensions match the output. Returns `nil, 1` if no
+---draw was captured this frame, or `nil` and a failing HRESULT if the capture or output validation
+---failed. A regular `with_target` write to the same texture invalidates the mask status. Use the
+---target as a texture after a successful result. Its UVs follow the full render target, including when
+---the game draws in an offset viewport.
+---
+---`state:mask_info(target)` → table or nil, HRESULT
+---@param target tw.RenderTarget
+function StateStack:mask_info(target) end
 
 ---API 8. Returns the device's maximum anisotropy for 2D texture minification. Returns 1 if anisotropic
 ---minification is unavailable, or 0 if the StateStack has expired. Use it to cap a value for
@@ -579,6 +639,26 @@ function StateStack:shader(job) end
 ---@param values number[]
 function StateStack:shader_constants(stage, first, values) end
 
+---API 10, inside `object:on_geometry`. Queues a `vs_3_0` and a `ps_3_0` ShaderJob as a single
+---replacement for an indexed triangle draw. The host checks the actual FVF at the draw and supports
+---`XYZ | NORMAL`, with optional additional FVF fields. The shader must declare matching inputs and
+---compatible vertex-to-pixel semantics. The last successful pair request for this geometry supplies
+---both shaders. A Lua error discards that callback's request.
+---
+---`state:shader_pair(vertex, pixel, options)` → HRESULT
+---@param vertex tw.ShaderJob
+---@param pixel tw.ShaderJob
+---@param options { transforms: integer?, vertex: { first: integer, values: number[] }?, pixel: { first: integer, values: number[] }? }|nil
+function StateStack:shader_pair(vertex, pixel, options) end
+
+---API 10, inside `tw.dx.on_frame`. Reads the active color target, including inside `with_target`.
+---Returns `width`, `height`, numeric D3D9 `format`, `multisample_type`, `multisample_quality`,
+---`samples` and boolean `depth`. `samples` is 1 without MSAA and nil for a nonmaskable MSAA mode whose
+---sample count D3D9 cannot report here.
+---
+---`state:target_info()` → table or nil, HRESULT
+function StateStack:target_info() end
+
 ---API 10, inside `object:on_geometry`. Reads the current fixed-function texture stage before this
 ---draw's queued overrides are applied. `stage` is an integer from 0 to 7. The result contains numeric
 ---`color_op`, `color_arg1`, `color_arg2`, `alpha_op` and boolean `texture_bound`. A disabled stage can
@@ -587,6 +667,19 @@ function StateStack:shader_constants(stage, first, values) end
 ---`state:texture_stage(stage)` → table or nil
 ---@param stage integer
 function StateStack:texture_stage(stage) end
+
+---API 10, inside `tw.dx.on_frame`. Binds the script's target, gives it a viewport covering the
+---texture, and calls `fn(state)`. An omitted `depth` or `"none"` detaches depth for the pass.
+---`"scene"` shares the current depth surface for testing. The host checks its size, format and sample
+---compatibility with the target, disables depth and stencil writes, and rejects attempts to enable
+---them inside the pass. Color, depth, extra render targets, viewport, and state/binding changes made
+---through `state` are restored on exit.
+---
+---`state:with_target(target, fn, depth)` → HRESULT
+---@param target tw.RenderTarget
+---@param fn fun(state: tw.StateStack)
+---@param depth 'none'|'scene'|nil
+function StateStack:with_target(target, fn, depth) end
 
 ---@class tw.TabHandle
 local TabHandle = {}
@@ -1054,7 +1147,18 @@ function tw.dx.compile_shader_file(name, options) end
 ---Numeric values for the Direct3D operations exposed in this release.
 ---
 ---`tw.dx.constants`
-tw.dx.constants = { ALPHABLENDENABLE = 27, ALPHATESTENABLE = 15, BLENDOP = 171, BLENDOP_ADD = 1, BLENDOP_MAX = 5, BLENDOP_MIN = 4, BLENDOP_REVSUBTRACT = 3, BLENDOP_SUBTRACT = 2, BLEND_DESTALPHA = 7, BLEND_DESTCOLOR = 9, BLEND_INVDESTALPHA = 8, BLEND_INVDESTCOLOR = 10, BLEND_INVSRCALPHA = 6, BLEND_INVSRCCOLOR = 4, BLEND_ONE = 2, BLEND_SRCALPHA = 5, BLEND_SRCALPHASAT = 11, BLEND_SRCCOLOR = 3, BLEND_ZERO = 1, COLORWRITEENABLE = 168, COLORWRITE_RGBA = 15, CULLMODE = 22, CULL_NONE = 1, DESTBLEND = 20, FILLMODE = 8, FILL_SOLID = 3, FILL_WIREFRAME = 2, FILTER_ANISOTROPIC = 3, FILTER_LINEAR = 2, FILTER_POINT = 1, FOGENABLE = 28, MAGFILTER = 5, MAXANISOTROPY = 10, MINFILTER = 6, MIPFILTER = 7, MULTISAMPLEANTIALIAS = 161, SCISSORTESTENABLE = 174, SRCBLEND = 19, STENCILENABLE = 52, TA_DIFFUSE = 0, TA_TEXTURE = 2, TOP_DISABLE = 1, TOP_MODULATE = 4, TOP_MODULATE2X = 5, TOP_SUBTRACT = 10, TRANSFORM_PROJECTION = 3, TRANSFORM_VIEW = 2, TRANSFORM_WORLD = 256, TRIANGLELIST = 4, TRIANGLESTRIP = 5, ZB_FALSE = 0, ZB_TRUE = 1, ZENABLE = 7, ZWRITEENABLE = 14 }
+tw.dx.constants = { ADDRESSU = 1, ADDRESSV = 2, ADDRESS_CLAMP = 3, ALPHABLENDENABLE = 27, ALPHATESTENABLE = 15, BLENDOP = 171, BLENDOP_ADD = 1, BLENDOP_MAX = 5, BLENDOP_MIN = 4, BLENDOP_REVSUBTRACT = 3, BLENDOP_SUBTRACT = 2, BLEND_DESTALPHA = 7, BLEND_DESTCOLOR = 9, BLEND_INVDESTALPHA = 8, BLEND_INVDESTCOLOR = 10, BLEND_INVSRCALPHA = 6, BLEND_INVSRCCOLOR = 4, BLEND_ONE = 2, BLEND_SRCALPHA = 5, BLEND_SRCALPHASAT = 11, BLEND_SRCCOLOR = 3, BLEND_ZERO = 1, COLORWRITEENABLE = 168, COLORWRITE_RGBA = 15, CULLMODE = 22, CULL_NONE = 1, DESTBLEND = 20, FILLMODE = 8, FILL_SOLID = 3, FILL_WIREFRAME = 2, FILTER_ANISOTROPIC = 3, FILTER_LINEAR = 2, FILTER_NONE = 0, FILTER_POINT = 1, FMT_A8R8G8B8 = 21, FMT_X8R8G8B8 = 22, FOGENABLE = 28, MAGFILTER = 5, MAXANISOTROPY = 10, MINFILTER = 6, MIPFILTER = 7, MULTISAMPLEANTIALIAS = 161, SCISSORTESTENABLE = 174, SRCBLEND = 19, STENCILENABLE = 52, TA_DIFFUSE = 0, TA_TEXTURE = 2, TOP_DISABLE = 1, TOP_MODULATE = 4, TOP_MODULATE2X = 5, TOP_SUBTRACT = 10, TRANSFORM_PROJECTION = 3, TRANSFORM_VIEW = 2, TRANSFORM_WORLD = 256, TRIANGLELIST = 4, TRIANGLESTRIP = 5, ZB_FALSE = 0, ZB_TRUE = 1, ZENABLE = 7, ZWRITEENABLE = 14 }
+
+---API 10. Declares a script-owned, sampleable 2D color target. Use `{width = 320, height = 180}` for
+---absolute pixels or `{scale = 50}` for a percentage from 1 to 100 of the current render target's
+---dimensions. Dimensions are checked against device caps and capped at 8192 per axis. `format` is
+---`"rgba8"` by default, or `"rgbx8"` for a target without stored alpha. Each target has one mip level
+---and one sample per pixel.
+---
+---`tw.dx.create_render_target(options)` → RenderTarget or nil, reason
+---@param options { width: integer?, height: integer?, scale: integer?, format: 'rgba8'|'rgbx8'|nil }
+---@return tw.RenderTarget
+function tw.dx.create_render_target(options) end
 
 ---API 7. Addresses a concrete Quest3D **3D Object** by group and channel name or by the zero-based
 ---index of the channel within that group. Use an index when names repeat. A subscription waits for its

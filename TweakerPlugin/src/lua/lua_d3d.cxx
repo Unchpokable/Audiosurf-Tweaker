@@ -5,6 +5,7 @@
 #include "engine/channel_ref.hxx"
 #include "engine/channel_vtable.hxx"
 #include "engine/engine_control.hxx"
+#include "engine/engine_frame.hxx"
 #include "engine/object_data_hook.hxx"
 
 #include "framework/channel_shim.hxx"
@@ -12,6 +13,7 @@
 #include "framework/d3d9_state.hxx"
 
 #include "lua/lua_d3d_pass.hxx"
+#include "lua/lua_d3d_target.hxx"
 #include "lua/lua_log.hxx"
 #include "lua/lua_registry.hxx"
 #include "lua/lua_sched.hxx"
@@ -24,6 +26,7 @@ namespace shim = tw::framework::channel_shim;
 namespace object_data = tw::engine::object_data_hook;
 namespace d3d9 = tw::framework::d3d9;
 namespace d3d_pass = tw::lua::d3d_pass;
+namespace targets = tw::lua::d3d_target;
 namespace groups = tw::engine::groups;
 namespace log = tw::lua::log;
 namespace shader = tw::lua::shader;
@@ -36,6 +39,8 @@ constexpr DWORD k_render_slot = k_pixel_samplers;
 constexpr std::size_t k_object_sampler_state_count = 4;
 constexpr UINT k_vertex_registers = 256;
 constexpr UINT k_pixel_registers = 224;
+constexpr D3DTRANSFORMSTATETYPE k_scene_transforms[] { D3DTS_WORLD, D3DTS_VIEW, D3DTS_PROJECTION };
+constexpr UINT k_scene_transform_registers = static_cast<UINT>(std::size(k_scene_transforms) * 4);
 
 struct render_state_rule {
     DWORD state;
@@ -133,10 +138,45 @@ struct shader_settings {
     }
 };
 
+struct geometry_material {
+    shader_settings shaders;
+    int transform_first;
+};
+
 struct draw_setting {
     DWORD slot;
     DWORD state;
     DWORD value;
+};
+
+struct mask_request {
+    int owner;
+    int target;
+    bool scene_depth;
+};
+
+struct mask_requests {
+    std::array<mask_request, 4> requests {};
+    std::size_t count = 0;
+
+    [[nodiscard]] std::span<const mask_request> active() const noexcept
+    {
+        return std::span(requests).first(count);
+    }
+
+    bool set(mask_request request) noexcept
+    {
+        auto items = std::span(requests).first(count);
+        if(const auto old = std::ranges::find(items, request.target, &mask_request::target); old != items.end()) {
+            *old = request;
+            return true;
+        }
+        if(count == requests.size()) {
+            return false;
+        }
+        requests[count++] = request;
+        return true;
+    }
 };
 
 struct draw_settings {
@@ -144,6 +184,8 @@ struct draw_settings {
     std::array<draw_setting, k_pixel_samplers * k_object_sampler_state_count + std::size(k_object_render_states)> entries;
     std::size_t count = 0;
     std::unique_ptr<shader_settings> shaders;
+    std::unique_ptr<geometry_material> material;
+    mask_requests masks;
 
     shader_settings& shader_state() noexcept
     {
@@ -176,6 +218,12 @@ struct draw_settings {
             else {
                 shaders->merge(*other.shaders);
             }
+        }
+        if(other.material != nullptr) {
+            material = std::move(other.material);
+        }
+        for(const auto& mask : other.masks.active()) {
+            masks.set(mask);
         }
     }
 
@@ -250,11 +298,30 @@ struct frame_context {
     A3d_Channel* geometry = nullptr;
     draw_settings pending;
     shader::binding bound_shaders;
+    std::array<int, k_pixel_samplers> sampled_targets {};
+};
+
+struct target_pass {
+    d3d9::state_scope scope;
+    shader::binding bound_shaders;
+    int id;
+    bool saved_diffuse;
+
+    target_pass(IDirect3DDevice9* device, int id, bool diffuse) noexcept
+        : scope(device)
+        , id(id)
+        , saved_diffuse(diffuse)
+    {
+    }
 };
 
 struct diffuse_vertex {
     float x, y, z, rhw;
     DWORD color;
+};
+
+struct fullscreen_vertex {
+    float x, y, z, rhw, u, v;
 };
 
 bool g_registered = false;
@@ -274,6 +341,7 @@ std::uint64_t g_device_epoch = 0;
 std::optional<bool> g_object_device_ok;
 D3DCAPS9 g_caps {};
 bool g_warned_draw_state = false;
+bool g_warned_material = false;
 
 std::vector<std::unique_ptr<object_binding>> g_objects;
 std::size_t g_geometry_subscriptions = 0;
@@ -282,7 +350,18 @@ thread_local bool g_in_engine_pass = false;
 thread_local frame_context* g_context = nullptr;
 thread_local object_context* g_object = nullptr;
 thread_local d3d9::state_scope* g_object_scope = nullptr;
+thread_local d3d9::state_scope* g_material_scope = nullptr;
+thread_local const draw_settings* g_indexed_settings = nullptr;
+std::optional<target_pass> g_target_pass;
 std::uint64_t g_last_token = 0;
+
+void close_target_pass(frame_context& context) noexcept
+{
+    if(g_target_pass) {
+        context.diffuse = g_target_pass->saved_diffuse;
+        g_target_pass.reset();
+    }
+}
 
 // Also used when Reset interrupts a callback or the prelude dispatcher itself fails.
 void close_callback(frame_context& context) noexcept
@@ -290,13 +369,17 @@ void close_callback(frame_context& context) noexcept
     if(context.token == 0) {
         return;
     }
+    close_target_pass(context);
     context.token = 0;
     context.owner = -1;
     context.diffuse = false;
     context.scope.reset();
     context.bound_shaders = {};
+    context.sampled_targets.fill(0);
     context.pending.count = 0;
     context.pending.shaders.reset();
+    context.pending.material.reset();
+    context.pending.masks.count = 0;
 }
 
 IDirect3DDevice9* usable_device() noexcept
@@ -373,6 +456,88 @@ void draw_with_settings(
     g_object_scope = nullptr;
 }
 
+bool read_scene_transforms(IDirect3DDevice9* device, std::span<float, k_scene_transform_registers * 4> values) noexcept
+{
+    for(std::size_t i = 0; i < std::size(k_scene_transforms); ++i) {
+        D3DMATRIX transform {};
+        if(FAILED(device->GetTransform(k_scene_transforms[i], &transform))) {
+            return false;
+        }
+        static_assert(sizeof(transform) == sizeof(float) * 16);
+        std::memcpy(values.data() + i * 16, &transform, sizeof(transform));
+    }
+    return std::ranges::all_of(values, [](float value) { return std::isfinite(value); });
+}
+
+bool supports_material(IDirect3DDevice9* device, const d3d9::indexed_draw& draw) noexcept
+{
+    DWORD fvf = 0;
+    return draw.primitive == D3DPT_TRIANGLELIST && draw.primitive_count != 0 && SUCCEEDED(device->GetFVF(&fvf))
+        && (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZ && (fvf & D3DFVF_NORMAL) != 0;
+}
+
+void report_material_fallback(std::string_view reason) noexcept
+{
+    if(!std::exchange(g_warned_material, true)) {
+        log::write(-1, "warning", "tw.dx.StateStack:shader_pair", reason);
+    }
+}
+
+HRESULT draw_material(IDirect3DDevice9* device, const d3d9::indexed_draw& draw, const geometry_material& material) noexcept
+{
+    if(!supports_material(device, draw)) {
+        report_material_fallback("shader pair skipped because the draw has no supported XYZ and NORMAL layout");
+        return draw.replay(device);
+    }
+
+    std::array<float, k_scene_transform_registers * 4> transforms;
+    if(material.transform_first >= 0 && !read_scene_transforms(device, transforms)) {
+        report_material_fallback("shader pair skipped because the scene transforms could not be read");
+        return draw.replay(device);
+    }
+
+    d3d9::state_scope scope(device);
+    if(material.shaders.apply(scope) && material.transform_first >= 0) {
+        scope.vertex_constants(static_cast<UINT>(material.transform_first), transforms);
+    }
+    if(!scope.complete()) {
+        scope.restore();
+        report_material_fallback("shader pair state could not be applied. Drawing with the previous shaders");
+        return draw.replay(device);
+    }
+
+    g_material_scope = &scope;
+    const HRESULT result = draw.replay(device);
+    g_material_scope = nullptr;
+    if((result == D3DERR_INVALIDCALL || result == D3DERR_NOTAVAILABLE) && usable_device() == device) {
+        scope.restore();
+        report_material_fallback("the device rejected the shader pair draw. Drawing with the previous shaders");
+        return draw.replay(device);
+    }
+    return result;
+}
+
+HRESULT wrap_indexed_geometry(IDirect3DDevice9* device, const d3d9::indexed_draw& draw) noexcept
+{
+    const auto* const settings = g_indexed_settings;
+    if(settings == nullptr || usable_device() != device) {
+        return draw.replay(device);
+    }
+
+    const HRESULT result = settings->material != nullptr ? draw_material(device, draw, *settings->material) : draw.replay(device);
+    // The pair's state has already been restored. The mask still uses the stock vertex inputs.
+    if(SUCCEEDED(result) && g_indexed_settings == settings && settings->masks.count != 0) {
+        const auto frame = tw::engine::frame::count();
+        for(const auto& request : settings->masks.active()) {
+            targets::capture_mask(device, g_caps, request.owner, request.target, frame, request.scene_depth, draw);
+            if(usable_device() != device) {
+                break;
+            }
+        }
+    }
+    return result;
+}
+
 void draw_geometry(
     A3d_Channel* channel, void* edx, shim::original_call_fn original, object_context& object, IDirect3DDevice9* device) noexcept
 {
@@ -388,6 +553,14 @@ void draw_geometry(
 
     draw_settings overrides;
     collect_draw_settings(object, device, overrides, channel);
+    if((overrides.material != nullptr || overrides.masks.count != 0) && object.epoch == g_device_epoch) {
+        g_indexed_settings = &overrides;
+        d3d9::set_indexed_draw_wrapper(&wrap_indexed_geometry);
+        draw_with_settings(channel, edx, original, device, object, &overrides);
+        d3d9::set_indexed_draw_wrapper(nullptr);
+        g_indexed_settings = nullptr;
+        return;
+    }
     draw_with_settings(channel, edx, original, device, object, &overrides);
 }
 
@@ -396,7 +569,8 @@ void wrap_stream(A3d_Channel* channel, void* edx, shim::original_call_fn origina
     // Both regular ObjectData and verified derived channels reach this method through slot 22.
     // The per-instance CallChannel wrapper supplies the object only during its original call.
     auto* const object = g_object;
-    if(object == nullptr || !g_in_engine_pass || object->epoch != g_device_epoch || g_context != nullptr || g_object_scope != nullptr) {
+    if(object == nullptr || !g_in_engine_pass || object->epoch != g_device_epoch || g_context != nullptr
+        || g_object_scope != nullptr || g_indexed_settings != nullptr) {
         original(channel, edx);
         return;
     }
@@ -426,7 +600,7 @@ void use_diffuse(d3d9::state_scope& scope) noexcept
     scope.stage_state(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
 }
 
-HRESULT draw_up(IDirect3DDevice9* device, D3DPRIMITIVETYPE primitive, UINT count, const void* vertices) noexcept
+HRESULT draw_up(IDirect3DDevice9* device, D3DPRIMITIVETYPE primitive, UINT count, const void* vertices, UINT stride_bytes) noexcept
 {
     // DrawPrimitiveUP clears stream 0. Preserve it even if the scope never sets a stream.
     IDirect3DVertexBuffer9* stream = nullptr;
@@ -437,7 +611,7 @@ HRESULT draw_up(IDirect3DDevice9* device, D3DPRIMITIVETYPE primitive, UINT count
         return saved;
     }
 
-    const HRESULT drawn = device->DrawPrimitiveUP(primitive, count, vertices, sizeof(diffuse_vertex));
+    const HRESULT drawn = device->DrawPrimitiveUP(primitive, count, vertices, stride_bytes);
     if(stream == nullptr) {
         return drawn;
     }
@@ -445,6 +619,50 @@ HRESULT draw_up(IDirect3DDevice9* device, D3DPRIMITIVETYPE primitive, UINT count
     const HRESULT restored = device->SetStreamSource(0, stream, offset, stride);
     stream->Release();
     return FAILED(drawn) ? drawn : restored;
+}
+
+HRESULT draw_fullscreen(IDirect3DDevice9* device, bool use_shader) noexcept
+{
+    D3DVIEWPORT9 viewport {};
+    const HRESULT read = device->GetViewport(&viewport);
+    if(FAILED(read)) {
+        return read;
+    }
+    // D3D9 XYZRHW coordinates need a half-pixel offset for texel-centred sampling.
+    const auto left = static_cast<float>(viewport.X) - 0.5f;
+    const auto top = static_cast<float>(viewport.Y) - 0.5f;
+    const auto right = left + static_cast<float>(viewport.Width);
+    const auto bottom = top + static_cast<float>(viewport.Height);
+    const fullscreen_vertex quad[] {
+        { left, top, 0.f, 1.f, 0.f, 0.f }, { right, top, 0.f, 1.f, 1.f, 0.f },
+        { left, bottom, 0.f, 1.f, 0.f, 1.f }, { right, bottom, 0.f, 1.f, 1.f, 1.f },
+    };
+
+    d3d9::state_scope scope(device);
+    scope.vertex_shader(nullptr);
+    scope.fvf(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    scope.render_state(D3DRS_ZENABLE, D3DZB_FALSE);
+    scope.render_state(D3DRS_ZWRITEENABLE, FALSE);
+    scope.render_state(D3DRS_STENCILENABLE, FALSE);
+    scope.render_state(D3DRS_ALPHATESTENABLE, FALSE);
+    scope.render_state(D3DRS_CULLMODE, D3DCULL_NONE);
+    scope.render_state(D3DRS_FILLMODE, D3DFILL_SOLID);
+    scope.render_state(D3DRS_FOGENABLE, FALSE);
+    scope.render_state(D3DRS_SCISSORTESTENABLE, FALSE);
+    scope.render_state(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN
+        | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+    if(!use_shader) {
+        scope.pixel_shader(nullptr);
+        scope.stage_state(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        scope.stage_state(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        scope.stage_state(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        scope.stage_state(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        scope.stage_state(0, D3DTSS_TEXCOORDINDEX, 0);
+        scope.stage_state(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+        scope.stage_state(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        scope.stage_state(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    }
+    return scope.complete() ? draw_up(device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(fullscreen_vertex)) : E_FAIL;
 }
 
 void dispatch_frame() noexcept
@@ -587,6 +805,7 @@ void on_device_ready() noexcept
     g_device_changed = true;
     ++g_device_epoch;
     g_warned_draw_state = false;
+    g_warned_material = false;
     g_caps = {};
     if(g_device_ready) {
         g_device->GetDeviceCaps(&g_caps);
@@ -595,6 +814,9 @@ void on_device_ready() noexcept
 
 void on_device_bind(IDirect3DDevice9* device, HWND) noexcept
 {
+    if(device != g_device) {
+        targets::reset();
+    }
     g_device = device;
     on_device_ready();
 }
@@ -608,9 +830,16 @@ void after_reset() noexcept
 void before_reset() noexcept
 {
     tw::lua::api::tw_dx_end();
+    targets::restore_capture();
+    if(auto* const scope = std::exchange(g_material_scope, nullptr)) {
+        scope->restore();
+    }
     if(g_object_scope != nullptr) {
         g_object_scope->restore();
     }
+    d3d9::set_indexed_draw_wrapper(nullptr);
+    g_indexed_settings = nullptr;
+    targets::reset();
     g_device_ready = false;
     g_device_changed = true;
     ++g_device_epoch;
@@ -668,11 +897,17 @@ void shutdown() noexcept
     d3d9::detach_device_bind_listener(&on_device_bind, &on_device_unbind);
     on_device_unbind();
     shader::clear();
+    targets::clear();
 }
 
 bool dispatching() noexcept
 {
     return g_context != nullptr;
+}
+
+void drop_owner(int owner) noexcept
+{
+    targets::drop_owner(owner);
 }
 
 bool is_object(A3d_Channel* channel, int api_version) noexcept
@@ -759,9 +994,33 @@ bool valid_token(std::uint64_t token) noexcept
         && tw::lua::sched::current_owner() == g_context->owner;
 }
 
+d3d9::state_scope& frame_scope() noexcept
+{
+    return g_target_pass ? g_target_pass->scope : *g_context->scope;
+}
+
 d3d9::state_scope* scope_for(std::uint64_t token) noexcept
 {
-    return valid_token(token) && g_context->scope ? &*g_context->scope : nullptr;
+    if(!valid_token(token) || !g_context->scope) {
+        return nullptr;
+    }
+    return &frame_scope();
+}
+
+bool target_access(int owner) noexcept
+{
+    return tw::lua::api::tw_dx_access(owner) && tw::lua::registry::find(owner)->api >= tw::lua::k_direct3d_targets_api;
+}
+
+d3d9::state_scope* target_scope(std::uint64_t token) noexcept
+{
+    auto* const scope = scope_for(token);
+    return scope != nullptr && target_access(g_context->owner) ? scope : nullptr;
+}
+
+shader::binding& frame_shaders() noexcept
+{
+    return g_target_pass ? g_target_pass->bound_shaders : g_context->bound_shaders;
 }
 
 HRESULT queue_sampler(DWORD sampler, DWORD state, DWORD value) noexcept
@@ -810,6 +1069,25 @@ HRESULT queue_render_state(DWORD state, DWORD value) noexcept
 
     g_context->pending.set(k_render_slot, state, value);
     return D3D_OK;
+}
+
+UINT shader_register_limit(bool vertex) noexcept
+{
+    if(vertex) {
+        return std::min<UINT>(g_caps.MaxVertexShaderConst, k_vertex_registers);
+    }
+    const auto major = D3DSHADER_VERSION_MAJOR(g_caps.PixelShaderVersion);
+    return major >= 3 ? k_pixel_registers : major >= 2 ? 32u : 0u;
+}
+
+bool valid_shader_range(UINT first, UINT count, UINT limit) noexcept
+{
+    return first < limit && count <= limit - first;
+}
+
+bool overlaps(UINT first, UINT count, UINT other_first, UINT other_count) noexcept
+{
+    return count != 0 && first < other_first + other_count && other_first < first + count;
 }
 } // namespace
 
@@ -916,6 +1194,123 @@ HRESULT tw_dx_texture_stage(std::uint64_t token, DWORD stage, DWORD* values) noe
     return result;
 }
 
+int tw_dx_target_create(int owner, UINT width, UINT height, UINT scale, DWORD format) noexcept
+{
+    return g_context == nullptr && target_access(owner)
+        ? targets::create(owner, width, height, scale, static_cast<D3DFORMAT>(format)) : -1;
+}
+
+int tw_dx_target_release(int owner, int id) noexcept
+{
+    return g_context == nullptr && target_access(owner) && targets::release(owner, id);
+}
+
+HRESULT tw_dx_target_info(std::uint64_t token, DWORD* values) noexcept
+{
+    return target_scope(token) != nullptr && values != nullptr ? targets::describe(g_context->device, values) : E_HANDLE;
+}
+
+HRESULT tw_dx_capture_mask(std::uint64_t token, int id, int scene_depth) noexcept
+{
+    if(!valid_token(token) || g_context->geometry == nullptr || !target_access(g_context->owner)) {
+        return E_HANDLE;
+    }
+    if(d3d_pass::current() != d3d_pass::kind::main) {
+        return D3DERR_NOTAVAILABLE;
+    }
+    if(!targets::is_mask(g_context->owner, id)) {
+        return E_INVALIDARG;
+    }
+
+    const mask_request request { g_context->owner, id, scene_depth != 0 };
+    auto combined = g_context->object_settings->masks;
+    auto& pending = g_context->pending.masks;
+    for(const auto& earlier : pending.active()) {
+        combined.set(earlier);
+    }
+    if(!combined.set(request) || !pending.set(request)) {
+        return E_OUTOFMEMORY;
+    }
+    return D3D_OK;
+}
+
+HRESULT tw_dx_mask_info(std::uint64_t token, int id, DWORD* values) noexcept
+{
+    if(target_scope(token) == nullptr || g_target_pass || values == nullptr) {
+        return E_HANDLE;
+    }
+    return targets::mask_info(g_context->device, g_context->owner, id, tw::engine::frame::count(), values);
+}
+
+HRESULT tw_dx_target_begin(std::uint64_t token, int id, int scene_depth) noexcept
+{
+    auto* const scope = target_scope(token);
+    if(scope == nullptr) {
+        return E_HANDLE;
+    }
+    if(id <= 0 || !scope->complete() || g_target_pass
+        || std::ranges::find(g_context->sampled_targets, id) != g_context->sampled_targets.end()) {
+        return D3DERR_INVALIDCALL;
+    }
+
+    auto& pass = g_target_pass.emplace(g_context->device, id, g_context->diffuse);
+    const HRESULT result = targets::bind(g_context->device, g_caps, g_context->owner, id, scene_depth != 0, pass.scope);
+    if(FAILED(result)) {
+        g_target_pass.reset();
+        return result;
+    }
+    g_context->diffuse = false;
+    return D3D_OK;
+}
+
+void tw_dx_target_end(std::uint64_t token) noexcept
+{
+    if(target_scope(token) != nullptr) {
+        close_target_pass(*g_context);
+    }
+}
+
+HRESULT tw_dx_target_clear(std::uint64_t token, DWORD color) noexcept
+{
+    auto* const scope = target_scope(token);
+    if(scope == nullptr || !g_target_pass || !scope->complete()) {
+        return D3DERR_INVALIDCALL;
+    }
+    return g_context->device->Clear(0, nullptr, D3DCLEAR_TARGET, color, 1.f, 0);
+}
+
+HRESULT tw_dx_bind_texture(std::uint64_t token, DWORD sampler, int id) noexcept
+{
+    auto* const scope = target_scope(token);
+    if(scope == nullptr) {
+        return E_HANDLE;
+    }
+    if(sampler >= k_pixel_samplers || id < 0 || (g_target_pass && g_target_pass->id == id)) {
+        return D3DERR_INVALIDCALL;
+    }
+    auto* const texture = id != 0 ? targets::texture(g_context->owner, id) : nullptr;
+    if(id != 0 && texture == nullptr) {
+        return E_HANDLE;
+    }
+    scope->texture(sampler, texture);
+    if(!scope->complete()) {
+        return E_FAIL;
+    }
+    if(!g_target_pass) {
+        g_context->sampled_targets[sampler] = id;
+    }
+    return D3D_OK;
+}
+
+HRESULT tw_dx_draw_fullscreen(std::uint64_t token) noexcept
+{
+    auto* const scope = target_scope(token);
+    if(scope == nullptr || !scope->complete()) {
+        return E_HANDLE;
+    }
+    return draw_fullscreen(g_context->device, frame_shaders().pixel != nullptr);
+}
+
 HRESULT tw_dx_render_state(std::uint64_t token, DWORD state, DWORD value) noexcept
 {
     if(!valid_token(token)) {
@@ -927,8 +1322,11 @@ HRESULT tw_dx_render_state(std::uint64_t token, DWORD state, DWORD value) noexce
     if(state > D3DRS_BLENDOPALPHA) {
         return E_INVALIDARG;
     }
+    if(g_target_pass && value != 0 && (state == D3DRS_ZWRITEENABLE || state == D3DRS_STENCILENABLE)) {
+        return E_INVALIDARG;
+    }
 
-    return g_context->scope->render_state(static_cast<D3DRENDERSTATETYPE>(state), value);
+    return frame_scope().render_state(static_cast<D3DRENDERSTATETYPE>(state), value);
 }
 
 HRESULT tw_dx_sampler_state(std::uint64_t token, DWORD sampler, DWORD state, DWORD value) noexcept
@@ -943,7 +1341,7 @@ HRESULT tw_dx_sampler_state(std::uint64_t token, DWORD sampler, DWORD state, DWO
     if(g_context->object_settings != nullptr) {
         return queue_sampler(sampler, state, value);
     }
-    return g_context->scope->sampler_state(sampler, static_cast<D3DSAMPLERSTATETYPE>(state), value);
+    return frame_scope().sampler_state(sampler, static_cast<D3DSAMPLERSTATETYPE>(state), value);
 }
 
 DWORD tw_dx_max_anisotropy(std::uint64_t token) noexcept
@@ -976,14 +1374,14 @@ HRESULT tw_dx_shader(std::uint64_t token, int id) noexcept
         return D3D_OK;
     }
 
-    auto& scope = *g_context->scope;
+    auto& scope = frame_scope();
     if(binding.vertex) {
         scope.vertex_shader(binding.vertex.get());
-        g_context->bound_shaders.vertex = std::move(binding.vertex);
+        frame_shaders().vertex = std::move(binding.vertex);
     }
     else {
         scope.pixel_shader(binding.pixel.get());
-        g_context->bound_shaders.pixel = std::move(binding.pixel);
+        frame_shaders().pixel = std::move(binding.pixel);
     }
     return scope.complete() ? D3D_OK : E_FAIL;
 }
@@ -994,10 +1392,7 @@ HRESULT tw_dx_shader_constants(std::uint64_t token, int vertex, UINT first, cons
         return E_HANDLE;
     }
 
-    const UINT pixel_limit = D3DSHADER_VERSION_MAJOR(g_caps.PixelShaderVersion) >= 3 ? k_pixel_registers
-        : D3DSHADER_VERSION_MAJOR(g_caps.PixelShaderVersion) >= 2 ? 32u : 0u;
-    const UINT limit = vertex != 0 ? std::min<UINT>(g_caps.MaxVertexShaderConst, k_vertex_registers) : pixel_limit;
-    if(values == nullptr || count == 0 || first >= limit || count > limit - first) {
+    if(values == nullptr || count == 0 || !valid_shader_range(first, count, shader_register_limit(vertex != 0))) {
         return E_INVALIDARG;
     }
 
@@ -1013,7 +1408,7 @@ HRESULT tw_dx_shader_constants(std::uint64_t token, int vertex, UINT first, cons
         return D3D_OK;
     }
 
-    auto& scope = *g_context->scope;
+    auto& scope = frame_scope();
     if(vertex != 0) {
         scope.vertex_constants(first, data);
     }
@@ -1021,6 +1416,53 @@ HRESULT tw_dx_shader_constants(std::uint64_t token, int vertex, UINT first, cons
         scope.pixel_constants(first, data);
     }
     return scope.complete() ? D3D_OK : E_FAIL;
+}
+
+HRESULT tw_dx_shader_pair(std::uint64_t token, int vertex_id, int pixel_id, int transform_first,
+    UINT vertex_first, const float* vertex_values, UINT vertex_count,
+    UINT pixel_first, const float* pixel_values, UINT pixel_count) noexcept
+{
+    if(!valid_token(token) || g_context->geometry == nullptr || registry::find(g_context->owner)->api < k_direct3d_material_api) {
+        return E_HANDLE;
+    }
+    if(D3DSHADER_VERSION_MAJOR(g_caps.VertexShaderVersion) < 3 || D3DSHADER_VERSION_MAJOR(g_caps.PixelShaderVersion) < 3) {
+        return D3DERR_NOTAVAILABLE;
+    }
+
+    const UINT vertex_limit = shader_register_limit(true);
+    if((vertex_count != 0 && (vertex_values == nullptr || !valid_shader_range(vertex_first, vertex_count, vertex_limit)))
+        || (pixel_count != 0 && (pixel_values == nullptr || !valid_shader_range(pixel_first, pixel_count, k_pixel_registers)))
+        || transform_first < -1) {
+        return E_INVALIDARG;
+    }
+    if(transform_first >= 0) {
+        const auto first = static_cast<UINT>(transform_first);
+        if(!valid_shader_range(first, k_scene_transform_registers, vertex_limit)
+            || overlaps(vertex_first, vertex_count, first, k_scene_transform_registers)) {
+            return E_INVALIDARG;
+        }
+    }
+
+    shader::binding pair;
+    const HRESULT prepared = shader::prepare_pair(g_context->owner, vertex_id, pixel_id, g_context->device, pair);
+    if(FAILED(prepared)) {
+        return prepared;
+    }
+
+    auto material = std::unique_ptr<geometry_material>(new(std::nothrow) geometry_material {});
+    if(material == nullptr) {
+        return E_OUTOFMEMORY;
+    }
+    material->shaders.binding = std::move(pair);
+    material->transform_first = transform_first;
+    if(vertex_count != 0) {
+        material->shaders.vs.set(vertex_first, { vertex_values, vertex_count * 4 });
+    }
+    if(pixel_count != 0) {
+        material->shaders.ps.set(pixel_first, { pixel_values, pixel_count * 4 });
+    }
+    g_context->pending.material = std::move(material);
+    return D3D_OK;
 }
 
 HRESULT tw_dx_diffuse(std::uint64_t token) noexcept
@@ -1034,6 +1476,7 @@ HRESULT tw_dx_diffuse(std::uint64_t token) noexcept
     }
 
     use_diffuse(*scope);
+    frame_shaders() = {};
     g_context->diffuse = scope->complete();
     return g_context->diffuse ? D3D_OK : E_FAIL;
 }
@@ -1052,6 +1495,6 @@ HRESULT tw_dx_draw_up(std::uint64_t token, DWORD primitive, UINT count, const vo
         return D3DERR_INVALIDCALL;
     }
 
-    return draw_up(g_context->device, static_cast<D3DPRIMITIVETYPE>(primitive), count, vertices);
+    return draw_up(g_context->device, static_cast<D3DPRIMITIVETYPE>(primitive), count, vertices, sizeof(diffuse_vertex));
 }
 } // namespace tw::lua::api

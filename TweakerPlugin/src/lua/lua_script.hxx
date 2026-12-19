@@ -64,6 +64,8 @@ inline constexpr int k_direct3d_import_object_api = 8;
 inline constexpr int k_direct3d_shader_api = 9;
 inline constexpr int k_direct3d_object_render_state_api = 10;
 inline constexpr int k_direct3d_geometry_api = 10;
+inline constexpr int k_direct3d_targets_api = 10;
+inline constexpr int k_direct3d_material_api = 10;
 inline constexpr std::string_view k_disable_unsaved_message =
     "Disabled for this session. Could not save scripts.cfg. The script may run again after restart.";
 

@@ -1752,3 +1752,71 @@ CgrPy подтвердил экспорты `HighPoly.dll`, а декомпил�
 после проверки, что соответствующий слот группы указывает на этот канал.
 Для пробы `PlayerCar_Sword2.cgr #234` идентифицирует геометрию
 `MainDeck` по связи `Surface #233 → ObjectData #234` из §11.1.
+
+### 11.7. Граница повтора draw для маски
+
+В копии существующей базы `21A8923D-B908-4104-AE88-B6718D8A8678.dll.i64` в IDA 9.3
+повторно проверен Hex-Rays `0x10003920`. Индексированный triangle list вызывает
+слот устройства 82 на `0x10003C18` после привязок на `0x10003B4B`,
+`0x10003B66` и `0x10003B76`. После draw ветка `0x10003C40` может вернуть
+текстурные трансформации к единичным, поэтому захват привязан к уже
+установленному перехвату `DrawIndexedPrimitive`, сразу после успешного исходного
+draw, пока движок ещё не вернулся в `StreamVertexData`. Сохранять или повторно
+вызывать CGR-ветку для этой операции не требуется. Параметры примитивов и
+привязки используются синхронно и не выносятся за пределы D3D-вызова.
+[Устройство потоков Direct3D 9](https://learn.microsoft.com/en-us/windows/win32/direct3d9/setting-the-stream-source).
+
+CgrPy `query dec Render_IndustrialTunnel 1934 --depth 2` подтверждает условную
+очистку Z перед композицией bloom и вложенную ветвь `#1659`. Запросы
+`query dec Render_IndustrialTunnel 1920 --depth 2`, `query dec RenderCommon 2 --depth 2`
+и `query dec RenderCommon 2605 --depth 3` показывают, что поздний штатный вызов
+плиток выставляет `TransparentTiles?=1`, то есть выбирает `puzzleBlockFilled`,
+а не ветвь `puzzleblock_noTransparency`. Такую плитку нельзя считать проверкой
+позднего непрозрачного перекрытия. Срок жизни привязок и содержимого depth для
+отложенного повтора у поздней границы ещё не подтверждён.
+
+После `Do_RenderPlayer` в `Render_IndustrialTunnel #905` также идёт `#2070`,
+который вызывает `TrafficHusks::Do_Render`. `render chain TrafficHusks 13`
+даёт `TrafficHusk #13 → Surface #16 → ObjectData #17`. У поверхности
+`#16` сохранены `SUTR=1`, `ZBUF=0`, `ZBWR=1`, `ALPR=0`. Поэтому `TrafficHusk`
+тоже не подходит как подтверждённый поздний непрозрачный окклюдер.
+
+### 11.8. Блоки буфера Pointman и порядок композиции
+
+`query dec SpecialPurpose 420 --depth 7` ведёт от `Do_PointmanElite` в
+`Do_CutPaste #177` и показывает `PointmanBuffer Table #1045` с ограничением
+размера очереди. `query dec CopyPasteBuffer 1 --depth 6` показывает обход
+`PointmanBuffer.Blocks[Index]` и выбор `#384` для обычного блока или `#391`
+для powerup. `render chain CopyPasteBuffer 51` ведёт от `Primitive Object #51`
+к поверхности `#66`. Его позиция привязана к `Player::CarBodyMotion` с
+подъёмом над кораблём и смещением по индексу в буфере. Через `cgr.cache.load_project()`
+у обычного блока `#51 → #66` и значка `#18 → #33` прочитаны одинаковые флаги
+`SUTR=0`, `ZBUF=0`, `ZBWR=1`, `ALPR=0`. Это поздние непрозрачные поверхности с
+включёнными Z-тестом и Z-записью по декодированию §11.4.
+
+`query dec Render_IndustrialTunnel 1320 --depth 2` и
+`query dec Render_IndustrialTunnel 7357 --depth 2` показывают, что вызов
+`RenderCommon::Do_RenderPlayer` предшествует `#6972 Do_RenderCopyPasteBuffer_DumptyPointman`
+в Normal и Minimalist. В Normal после `#6972` также идут `#2142 Do_RenderBloom`
+и `#3785 Do_FullSceneRadialBlur`. `query dec Render_IndustrialTunnel 3786 --depth 4`
+и `query dec Render_IndustrialTunnel 6792 --depth 3` показывают переход к GUI-камере
+и draw `RadialBlurOverlay` по условию. Этот порядок позволяет штатному radial
+накладываться на уже нарисованные блоки буфера, как наблюдал владелец.
+
+### 11.9. Входы металлического материала у фактического draw
+
+`render chain PlayerCar_Sword2 218` в CgrPy подтверждает связку
+`#233 MainDeck → #234 Vertex Data`. Нативный захват в §11.5 даёт
+`FVF=0x312` (`XYZ | NORMAL | TEX3`), stride 48 и отсутствие `DIFFUSE`.
+Материал использует только `POSITION0` и `NORMAL0`.
+
+В копиях существующих баз IDA 9.3 проверены `3237CF29 0x1BC0` и
+`21A8923D 0x1950/0x31C0/0x3920`. `Surface` передаёт геометрии 64 байта
+матрицы на `0x1F17`, затем вызывает её на `0x1F2C`. Геометрический
+слот `SetWorldMatrix` на `0x31C0` копирует матрицу в поле объекта.
+На входе в `StreamVertexData` это поле само по себе не доказывает актуальную
+привязку `D3DTS_WORLD`. Штатная ветвь выставляет реальный FVF и буферы на
+`0x3B4B/0x3B66/0x3B76`, затем вызывает `DrawIndexedPrimitive` на `0x3C18`.
+Поэтому контракт материала опирается на состояние устройства у фактического
+draw, а не на адрес кеша матрицы канала или на FVF предыдущей поверхности.
+[Сопоставление FVF с декларацией в Direct3D 9](https://learn.microsoft.com/en-us/windows/win32/direct3d9/mapping-fvf-codes-to-a-directx-9-declaration).

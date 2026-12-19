@@ -334,6 +334,14 @@ and pass the ready job to `state:shader(job)` during a Direct3D draw.
 The API uses the registers declared in your HLSL. Upload your own float4
 values through `state:shader_constants(stage, first, values)`.
 
+Use [`state:shader_pair`](api-reference.md#stateshader_pairvertex-pixel-options--hresult)
+in `on_geometry` when the `vs_3_0` and `ps_3_0` must apply together. Pass their
+constant blocks in the same request. For example, `transforms = 0` supplies
+the draw's `WORLD`, `VIEW`, and `PROJECTION` matrices to vertex registers
+`c0`–`c11`. Read position and normal from the verified `XYZ | NORMAL` stream.
+If the world transform includes nonuniform scaling, use the inverse transpose
+of its linear part when transforming normals.
+
 Use API 10 to change [blend or depth state on an object](api-reference.md#objecton_drawfn).
 For a translucent material, return an explicit alpha from the pixel shader.
 Set `ALPHABLENDENABLE` to 1, use `BLEND_SRCALPHA` and `BLEND_INVSRCALPHA`
@@ -352,6 +360,19 @@ With a replacement pixel shader, reproduce the relevant operation if the
 effect needs the stock textured color. For example, a stage using
 `TOP_SUBTRACT` with diffuse as its first argument and texture as its
 second needs the sampled RGB subtracted from the lit vertex color.
+
+For a two-pass effect, declare a [render target](api-reference.md#direct3d-9)
+once, then draw into it with `state:with_target` inside `tw.dx.on_frame`.
+Clear or fully overwrite it before reading. After the pass returns,
+bind the target as a texture with `state:bind_texture`, select the shader
+for composition, and call `state:draw_fullscreen`. Use the shader to choose
+which pixels to write over the game scene, before the stock HUD draws.
+
+To build a silhouette effect, use `state:capture_mask` in a main-pass
+`on_geometry` callback for the chosen mesh. Query `state:mask_info` in
+`tw.dx.on_frame` and blur or composite the mask when it is available. Scene
+depth captures occlusion from earlier draws. A later object in the same frame
+can still cover the source geometry after the mask has been recorded.
 
 ### Object callback timing
 
