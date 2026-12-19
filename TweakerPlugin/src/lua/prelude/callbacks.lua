@@ -105,6 +105,7 @@ local handlers = {}
 local dx_handlers = {}
 local K_DX_FRAME = 9
 local K_DX_DRAW = 10
+local K_DX_GEOMETRY = 11
 local before_ready_count = 0
 
 function S.enlist_dx(owner, fn)
@@ -204,11 +205,12 @@ end
 -- never changes, so this table needs no maintenance across any of that.
 local call_handlers = {}
 
-function S.enlist_dx_draw(owner, group, name, index, fn)
-    if not may_register(owner, "tw.dx.object3d_ch:on_draw", fn) then return end
-    local id = C.tw_dx_on_draw(owner, group, name, index)
+function S.enlist_dx_draw(owner, group, name, index, per_geometry, fn)
+    local key = per_geometry and "tw.dx.object3d_ch:on_geometry" or "tw.dx.object3d_ch:on_draw"
+    if not may_register(owner, key, fn) then return end
+    local id = C.tw_dx_on_draw(owner, group, name, index, per_geometry and 1 or 0)
     if id >= 0 then
-        call_handlers[id] = { fn = fn, owner = owner }
+        call_handlers[id] = { fn = fn, owner = owner, kind = per_geometry and K_DX_GEOMETRY or K_DX_DRAW }
     end
 end
 
@@ -322,7 +324,7 @@ end
 -- and draw settings are merged on success before the token is invalidated.
 local function guarded_dx(owner, kind, fn, device)
     local _, _, ok = guarded(owner, kind, S.call_dx, fn, device)
-    if kind == K_DX_DRAW then
+    if kind == K_DX_DRAW or kind == K_DX_GEOMETRY then
         C.tw_dx_finish_draw(ok and 1 or 0)
     end
     C.tw_dx_end()
@@ -341,7 +343,7 @@ function exports.dispatch_dx_draw(id, pointer)
     local rec = call_handlers[id]
     if rec == nil then return end
     tw.frame = C_frame()
-    guarded_dx(rec.owner, K_DX_DRAW, rec.fn, S.dx_device(pointer))
+    guarded_dx(rec.owner, rec.kind, rec.fn, S.dx_device(pointer))
 end
 
 function exports.dispatch_tick()

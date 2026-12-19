@@ -11,6 +11,7 @@
 #include "framework/d3d9_hooks.hxx"
 #include "framework/d3d9_state.hxx"
 
+#include "lua/lua_d3d_pass.hxx"
 #include "lua/lua_log.hxx"
 #include "lua/lua_registry.hxx"
 #include "lua/lua_sched.hxx"
@@ -22,18 +23,36 @@ namespace
 namespace shim = tw::framework::channel_shim;
 namespace object_data = tw::engine::object_data_hook;
 namespace d3d9 = tw::framework::d3d9;
+namespace d3d_pass = tw::lua::d3d_pass;
 namespace groups = tw::engine::groups;
 namespace log = tw::lua::log;
 namespace shader = tw::lua::shader;
 
-constexpr GUID k_channel_caller { 0x9E2350D9, 0xA93D, 0x4CC1, { 0xBC, 0xCE, 0x93, 0x0A, 0x60, 0xAF, 0x14, 0xA4 } };
 constexpr GUID k_object { 0x10C20C0A, 0x7A55, 0x4084, { 0x86, 0x76, 0x95, 0xE5, 0x69, 0x9B, 0xCE, 0xC2 } };
 constexpr GUID k_import_object { 0x624FAFE1, 0x326D, 0x4444, { 0x87, 0x68, 0xD0, 0xD4, 0x05, 0xFE, 0x0D, 0x23 } };
 
 constexpr DWORD k_pixel_samplers = 16;
 constexpr DWORD k_render_slot = k_pixel_samplers;
+constexpr std::size_t k_object_sampler_state_count = 4;
 constexpr UINT k_vertex_registers = 256;
 constexpr UINT k_pixel_registers = 224;
+
+struct render_state_rule {
+    DWORD state;
+    DWORD first_value;
+    DWORD last_value;
+    int since;
+};
+
+constexpr render_state_rule k_object_render_states[] {
+    { D3DRS_FILLMODE, D3DFILL_WIREFRAME, D3DFILL_SOLID, tw::lua::k_direct3d_object_api },
+    { D3DRS_ALPHABLENDENABLE, FALSE, TRUE, tw::lua::k_direct3d_object_render_state_api },
+    { D3DRS_SRCBLEND, D3DBLEND_ZERO, D3DBLEND_SRCALPHASAT, tw::lua::k_direct3d_object_render_state_api },
+    { D3DRS_DESTBLEND, D3DBLEND_ZERO, D3DBLEND_INVDESTCOLOR, tw::lua::k_direct3d_object_render_state_api },
+    { D3DRS_BLENDOP, D3DBLENDOP_ADD, D3DBLENDOP_MAX, tw::lua::k_direct3d_object_render_state_api },
+    { D3DRS_ZWRITEENABLE, FALSE, TRUE, tw::lua::k_direct3d_object_render_state_api },
+    { D3DRS_ZENABLE, D3DZB_FALSE, D3DZB_TRUE, tw::lua::k_direct3d_object_render_state_api },
+};
 
 template<UINT Count>
 struct shader_constants {
@@ -94,17 +113,19 @@ struct shader_settings {
         }
     }
 
-    bool apply(d3d9::state_scope& scope) const noexcept
+    bool apply(d3d9::state_scope& scope, const shader_settings* overrides = nullptr) const noexcept
     {
-        if(binding.vertex) {
-            scope.vertex_shader(binding.vertex.get());
-            vs.visit([&](UINT first, auto data) {
+        const auto& vertex = overrides != nullptr && overrides->binding.vertex ? *overrides : *this;
+        if(vertex.binding.vertex) {
+            scope.vertex_shader(vertex.binding.vertex.get());
+            vertex.vs.visit([&](UINT first, auto data) {
                 scope.vertex_constants(first, data);
             });
         }
-        if(binding.pixel) {
-            scope.pixel_shader(binding.pixel.get());
-            ps.visit([&](UINT first, auto data) {
+        const auto& pixel = overrides != nullptr && overrides->binding.pixel ? *overrides : *this;
+        if(pixel.binding.pixel) {
+            scope.pixel_shader(pixel.binding.pixel.get());
+            pixel.ps.visit([&](UINT first, auto data) {
                 scope.pixel_constants(first, data);
             });
         }
@@ -119,8 +140,8 @@ struct draw_setting {
 };
 
 struct draw_settings {
-    // Four filtering settings per pixel sampler and one render state. Repeated writes replace the value.
-    std::array<draw_setting, k_pixel_samplers * 4 + 1> entries;
+    // One entry for each supported render state or sampler/state pair.
+    std::array<draw_setting, k_pixel_samplers * k_object_sampler_state_count + std::size(k_object_render_states)> entries;
     std::size_t count = 0;
     std::unique_ptr<shader_settings> shaders;
 
@@ -158,9 +179,21 @@ struct draw_settings {
         }
     }
 
-    bool apply(d3d9::state_scope& scope) const noexcept
+    [[nodiscard]] bool empty() const noexcept
+    {
+        return count == 0 && shaders == nullptr;
+    }
+
+    bool apply_states(d3d9::state_scope& scope, const draw_settings* overrides = nullptr) const noexcept
     {
         for(const auto& entry : std::span(entries).first(count)) {
+            const auto matches = [&entry](const draw_setting& over) {
+                return entry.slot == over.slot && entry.state == over.state;
+            };
+            if(overrides != nullptr && std::ranges::any_of(std::span(overrides->entries).first(overrides->count), matches)) {
+                continue;
+            }
+
             const HRESULT result = entry.slot == k_render_slot
                 ? scope.render_state(static_cast<D3DRENDERSTATETYPE>(entry.state), entry.value)
                 : scope.sampler_state(entry.slot, static_cast<D3DSAMPLERSTATETYPE>(entry.state), entry.value);
@@ -168,13 +201,27 @@ struct draw_settings {
                 return false;
             }
         }
-        return shaders == nullptr || shaders->apply(scope);
+        return true;
+    }
+
+    bool apply(d3d9::state_scope& scope, const draw_settings* overrides) const noexcept
+    {
+        if(!apply_states(scope, overrides) || (overrides != nullptr && !overrides->apply_states(scope))) {
+            return false;
+        }
+
+        const auto* const geometry_shaders = overrides != nullptr ? overrides->shaders.get() : nullptr;
+        if(shaders != nullptr) {
+            return shaders->apply(scope, geometry_shaders);
+        }
+        return geometry_shaders == nullptr || geometry_shaders->apply(scope);
     }
 };
 
 struct draw_subscriber {
     int id;
     std::uint64_t order;
+    bool per_geometry = false;
 };
 
 struct object_binding {
@@ -182,6 +229,7 @@ struct object_binding {
     A3d_ChannelGroup* group;
     groups::generation generation;
     std::shared_ptr<std::vector<draw_subscriber>> subscribers;
+    std::size_t geometry_subscribers = 0;
 };
 
 struct object_context {
@@ -189,6 +237,7 @@ struct object_context {
     std::uint64_t epoch;
     draw_settings settings;
     bool collected = false;
+    bool has_geometry_subscribers = false;
 };
 
 struct frame_context {
@@ -198,6 +247,7 @@ struct frame_context {
     int owner = -1;
     bool diffuse = false;
     draw_settings* object_settings = nullptr;
+    A3d_Channel* geometry = nullptr;
     draw_settings pending;
     shader::binding bound_shaders;
 };
@@ -226,6 +276,7 @@ D3DCAPS9 g_caps {};
 bool g_warned_draw_state = false;
 
 std::vector<std::unique_ptr<object_binding>> g_objects;
+std::size_t g_geometry_subscriptions = 0;
 
 thread_local bool g_in_engine_pass = false;
 thread_local frame_context* g_context = nullptr;
@@ -272,40 +323,44 @@ void wrap_object(A3d_Channel* channel, void* edx, void* user, shim::original_cal
 {
     const auto* binding = static_cast<const object_binding*>(user);
     object_context context { binding->subscribers, g_device_epoch };
+    context.has_geometry_subscribers = binding->geometry_subscribers != 0;
     auto* const previous = std::exchange(g_object, &context);
     original(channel, edx);
     g_object = previous;
 }
 
-void draw_geometry(
-    A3d_Channel* channel,
-    void* edx,
-    shim::original_call_fn original,
-    object_context& object,
-    IDirect3DDevice9* device) noexcept
+void collect_draw_settings(
+    const object_context& object, IDirect3DDevice9* device, draw_settings& settings, A3d_Channel* geometry) noexcept
 {
-    if(!object.collected) {
-        object.collected = true;
-        frame_context context { device };
-        context.object_settings = &object.settings;
-        g_context = &context;
-        for(const auto& subscriber : *object.subscribers) {
-            if(object.epoch != g_device_epoch) {
-                break;
-            }
+    frame_context context { device };
+    context.object_settings = &settings;
+    context.geometry = geometry;
+    g_context = &context;
+
+    for(const auto& subscriber : *object.subscribers) {
+        if(object.epoch != g_device_epoch) {
+            break;
+        }
+        if(subscriber.per_geometry == (geometry != nullptr)) {
             tw::lua::sched::dispatch_dx_draw(subscriber.id, device);
             close_callback(context);
         }
-        g_context = nullptr;
     }
 
-    if((object.settings.count == 0 && object.settings.shaders == nullptr) || object.epoch != g_device_epoch) {
+    g_context = nullptr;
+}
+
+void draw_with_settings(
+    A3d_Channel* channel, void* edx, shim::original_call_fn original, IDirect3DDevice9* device,
+    const object_context& object, const draw_settings* overrides) noexcept
+{
+    if((object.settings.empty() && (overrides == nullptr || overrides->empty())) || object.epoch != g_device_epoch) {
         original(channel, edx);
         return;
     }
 
     d3d9::state_scope scope(device);
-    if(!object.settings.apply(scope)) {
+    if(!object.settings.apply(scope, overrides)) {
         scope.restore();
         if(!std::exchange(g_warned_draw_state, true)) {
             log::write(-1, "warning", "tw.dx.object3d_ch:on_draw", "could not apply draw state; drawing with game settings");
@@ -316,6 +371,24 @@ void draw_geometry(
     g_object_scope = &scope;
     original(channel, edx);
     g_object_scope = nullptr;
+}
+
+void draw_geometry(
+    A3d_Channel* channel, void* edx, shim::original_call_fn original, object_context& object, IDirect3DDevice9* device) noexcept
+{
+    if(!object.collected) {
+        object.collected = true;
+        collect_draw_settings(object, device, object.settings, nullptr);
+    }
+
+    if(!object.has_geometry_subscribers || object.epoch != g_device_epoch) {
+        draw_with_settings(channel, edx, original, device, object, nullptr);
+        return;
+    }
+
+    draw_settings overrides;
+    collect_draw_settings(object, device, overrides, channel);
+    draw_with_settings(channel, edx, original, device, object, &overrides);
 }
 
 void wrap_stream(A3d_Channel* channel, void* edx, shim::original_call_fn original) noexcept
@@ -412,7 +485,8 @@ void attach_hud() noexcept
 
     A3d_Channel* const channel = tw::engine::channels::find_channel_at(group, channel_index);
     const char* const name = channel != nullptr ? tw::engine::channels::name_of(channel) : nullptr;
-    if(name == nullptr || std::strcmp(name, channel_name) != 0 || !tw::engine::channel_kind::is_type(channel, k_channel_caller)
+    if(name == nullptr || std::strcmp(name, channel_name) != 0
+        || !tw::engine::channel_kind::is_type(channel, tw::engine::channel_kind::k_channel_caller)
         || !tw::engine::vtable::slot_is_code(channel, sizeof(void*))
         || !shim::subscribe_wrapper(channel, group, &wrap_hud, &g_hud_channel)) {
         log::writef(-1, "warning", "tw.dx.on_frame", "cannot hook {}#{} ({})", group_name, channel_index, channel_name);
@@ -434,6 +508,7 @@ void detach_hud() noexcept
 
 void on_group_unloading(A3d_ChannelGroup* group, groups::generation generation) noexcept
 {
+    d3d_pass::forget_group(group);
     if(g_hud_group == group) {
         // The group teardown already removed the shim.
         g_hud_channel = nullptr;
@@ -441,7 +516,12 @@ void on_group_unloading(A3d_ChannelGroup* group, groups::generation generation) 
     }
     // The groups hook already retired the channel shims, including in-flight wrappers.
     std::erase_if(g_objects, [group, generation](const auto& binding) {
-        return binding->group == group && binding->generation == generation;
+        if(binding->group != group || binding->generation != generation) {
+            return false;
+        }
+
+        g_geometry_subscriptions -= binding->geometry_subscribers;
+        return true;
     });
     if(g_objects.empty()) {
         object_data::request(nullptr);
@@ -466,6 +546,9 @@ void begin_frame() noexcept
     if(!g_listening) {
         detach_hud();
     }
+    if(g_geometry_subscriptions == 0) {
+        d3d_pass::refresh(false);
+    }
     if(!g_listening && g_objects.empty()) {
         return;
     }
@@ -482,6 +565,9 @@ void begin_frame() noexcept
         if(g_hud_channel == nullptr) {
             attach_hud();
         }
+    }
+    if(g_geometry_subscriptions != 0) {
+        d3d_pass::refresh(true);
     }
 
     g_device_changed = false;
@@ -570,10 +656,12 @@ void shutdown() noexcept
     g_initialized = false;
     g_in_engine_pass = false;
     detach_hud();
+    d3d_pass::clear();
     for(const auto& object : g_objects) {
         shim::unsubscribe(object->channel, object.get());
     }
     g_objects.clear();
+    g_geometry_subscriptions = 0;
     object_data::request(nullptr);
 
     d3d9::detach_device_reset_listener(&before_reset, &after_reset);
@@ -596,12 +684,13 @@ bool is_object(A3d_Channel* channel, int api_version) noexcept
         && tw::engine::vtable::slot_is_code(channel, sizeof(void*));
 }
 
-bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::uint64_t order) noexcept
+bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::uint64_t order, bool per_geometry) noexcept
 {
     const auto generation = groups::generation_of(group);
     auto at = find_object(channel);
     if(at != g_objects.end() && ((*at)->group != group || (*at)->generation != generation)) {
         shim::unsubscribe(channel, at->get());
+        g_geometry_subscriptions -= (*at)->geometry_subscribers;
         g_objects.erase(at);
         if(g_objects.empty()) {
             object_data::request(nullptr);
@@ -617,7 +706,11 @@ bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::
         object_data::request(&wrap_stream);
     }
     auto& subscribers = edit_subscribers(**at);
-    subscribers.insert(std::ranges::upper_bound(subscribers, order, {}, &draw_subscriber::order), { id, order });
+    subscribers.insert(std::ranges::upper_bound(subscribers, order, {}, &draw_subscriber::order), { id, order, per_geometry });
+    if(per_geometry) {
+        ++(*at)->geometry_subscribers;
+        ++g_geometry_subscriptions;
+    }
     return true;
 }
 
@@ -628,7 +721,15 @@ void unsubscribe_draw(A3d_Channel* channel, int id) noexcept
         return;
     }
     auto& subscribers = edit_subscribers(**at);
-    std::erase_if(subscribers, [id](const draw_subscriber& item) { return item.id == id; });
+    const auto subscriber = std::ranges::find(subscribers, id, &draw_subscriber::id);
+    if(subscriber == subscribers.end()) {
+        return;
+    }
+    if(subscriber->per_geometry) {
+        --(*at)->geometry_subscribers;
+        --g_geometry_subscriptions;
+    }
+    subscribers.erase(subscriber);
     if(subscribers.empty()) {
         shim::unsubscribe(channel, at->get());
         g_objects.erase(at);
@@ -693,6 +794,23 @@ HRESULT queue_sampler(DWORD sampler, DWORD state, DWORD value) noexcept
     g_context->pending.set(sampler, static_cast<D3DSAMPLERSTATETYPE>(state), value);
     return D3D_OK;
 }
+
+HRESULT queue_render_state(DWORD state, DWORD value) noexcept
+{
+    const auto* const rule = std::ranges::find(k_object_render_states, state, &render_state_rule::state);
+    if(rule == std::end(k_object_render_states) || tw::lua::registry::find(g_context->owner)->api < rule->since) {
+        return E_NOTIMPL;
+    }
+    if(value < rule->first_value || value > rule->last_value) {
+        return E_INVALIDARG;
+    }
+    if(state == D3DRS_BLENDOP && value != D3DBLENDOP_ADD && (g_caps.PrimitiveMiscCaps & D3DPMISCCAPS_BLENDOP) == 0) {
+        return D3DERR_NOTAVAILABLE;
+    }
+
+    g_context->pending.set(k_render_slot, state, value);
+    return D3D_OK;
+}
 } // namespace
 
 namespace tw::lua::api
@@ -711,6 +829,11 @@ int tw_dx_access(int owner) noexcept
 int tw_dx_object_access(int owner) noexcept
 {
     return tw_dx_access(owner) && registry::find(owner)->api >= k_direct3d_object_api;
+}
+
+int tw_dx_geometry_access(int owner) noexcept
+{
+    return tw_dx_object_access(owner) && registry::find(owner)->api >= k_direct3d_geometry_api;
 }
 
 void tw_dx_listening(int listening) noexcept
@@ -748,20 +871,58 @@ void tw_dx_finish_draw(int keep) noexcept
     }
 }
 
+int tw_dx_render_pass(std::uint64_t token) noexcept
+{
+    if(!valid_token(token) || g_context->geometry == nullptr) {
+        return -1;
+    }
+    return static_cast<int>(d3d_pass::current());
+}
+
+const char* tw_dx_geometry(std::uint64_t token, int* index) noexcept
+{
+    if(!valid_token(token) || g_context->geometry == nullptr || index == nullptr) {
+        return nullptr;
+    }
+    return tw::engine::channels::address_of(g_context->geometry, *index);
+}
+
+HRESULT tw_dx_texture_stage(std::uint64_t token, DWORD stage, DWORD* values) noexcept
+{
+    if(!valid_token(token) || g_context->geometry == nullptr) {
+        return E_HANDLE;
+    }
+    if(stage >= 8 || values == nullptr) {
+        return E_INVALIDARG;
+    }
+
+    auto* const device = g_context->device;
+    constexpr D3DTEXTURESTAGESTATETYPE fields[] {
+        D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_COLORARG2, D3DTSS_ALPHAOP,
+    };
+    for(std::size_t i = 0; i < std::size(fields); ++i) {
+        const HRESULT result = device->GetTextureStageState(stage, fields[i], &values[i]);
+        if(FAILED(result)) {
+            return result;
+        }
+    }
+
+    IDirect3DBaseTexture9* texture = nullptr;
+    const HRESULT result = device->GetTexture(stage, &texture);
+    values[std::size(fields)] = texture != nullptr;
+    if(texture != nullptr) {
+        texture->Release();
+    }
+    return result;
+}
+
 HRESULT tw_dx_render_state(std::uint64_t token, DWORD state, DWORD value) noexcept
 {
     if(!valid_token(token)) {
         return E_HANDLE;
     }
     if(g_context->object_settings != nullptr) {
-        if(state != D3DRS_FILLMODE) {
-            return E_NOTIMPL;
-        }
-        if(value != D3DFILL_WIREFRAME && value != D3DFILL_SOLID) {
-            return E_INVALIDARG;
-        }
-        g_context->pending.set(k_render_slot, state, value);
-        return D3D_OK;
+        return queue_render_state(state, value);
     }
     if(state > D3DRS_BLENDOPALPHA) {
         return E_INVALIDARG;

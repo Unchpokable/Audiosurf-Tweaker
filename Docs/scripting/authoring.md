@@ -300,7 +300,7 @@ fields reached through a variable (`local hud = tw.hud; hud.txt()`) are not — 
 
 `"api"` in `twproject.json` is the version of the `tw` API your script is written against;
 `tw.api_version` in the game is the version the Tweaker provides. The built script carries yours in
-its header (for example, `-- @api 9`), and a Tweaker with an older API **does not run the script** — its row says
+its header (for example, `-- @api 10`), and a Tweaker with an older API **does not run the script** — its row says
 which version it needs — instead of letting it fail on the first name that version does not have.
 
 A name added in a later API than your project's `"api"` is a warning (TW0303): using it means the
@@ -334,10 +334,29 @@ and pass the ready job to `state:shader(job)` during a Direct3D draw.
 The API uses the registers declared in your HLSL. Upload your own float4
 values through `state:shader_constants(stage, first, values)`.
 
+Use API 10 to change [blend or depth state on an object](api-reference.md#objecton_drawfn).
+For a translucent material, return an explicit alpha from the pixel shader.
+Set `ALPHABLENDENABLE` to 1, use `BLEND_SRCALPHA` and `BLEND_INVSRCALPHA`
+for the source and destination, and use `BLENDOP_ADD`. Leave `ZENABLE`
+at its stock value to keep the object's depth test and set `ZWRITEENABLE`
+to 0 if the transparent object should leave the depth buffer untouched.
+The game's draw order still determines which colors are already in the
+frame buffer when the object blends.
+
+Use API 10's [`object:on_geometry`](api-reference.md#objecton_geometryfn)
+when the object uses different materials for separate parts. Filter by
+`state:render_pass()` to affect only the main world pass, only the
+radial pass, or both. `state:geometry()` identifies the mesh, and
+`state:texture_stage(0)` gives the game's color operation and arguments.
+With a replacement pixel shader, reproduce the relevant operation if the
+effect needs the stock textured color. For example, a stage using
+`TOP_SUBTRACT` with diffuse as its first argument and texture as its
+second needs the sampled RGB subtracted from the lit vertex color.
+
 ### Object callback timing
 
 In the in-game **Scripts** tab, the `on_draw` badge shows the time spent
-in a script's object callbacks, averaged in milliseconds per engine
+in a script's object and geometry callbacks, averaged in milliseconds per engine
 frame. It includes synchronous work done inside the callbacks.
 Queued render state changes and GPU execution happen later.
 

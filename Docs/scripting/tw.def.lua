@@ -1,5 +1,5 @@
 ---@meta
--- The Audiosurf Tweaker scripting API (tw.*), for Lua Language Server. API 9.
+-- The Audiosurf Tweaker scripting API (tw.*), for Lua Language Server. API 10.
 --
 -- Generated from Docs/scripting/api.json and Docs/scripting/api-reference.md; do not edit.
 -- In a project made by `twllink --new` this is already wired up (.luarc.json). Elsewhere, add the
@@ -430,6 +430,15 @@ local Object3DChannel = {}
 ---@param fn fun(device: any, state: tw.StateStack)
 function Object3DChannel:on_draw(fn) end
 
+---API 10. Registers `fn(device, state)` at script load or in `tw.on_ready`. The callback runs for each
+---supported geometry stream inside the object. Quest3D has set up the material and texture stages by
+---this point. It can still cull the geometry, and it sets the FVF and vertex streams inside the
+---geometry renderer.
+---
+---`object:on_geometry(fn)`
+---@param fn fun(device: any, state: tw.StateStack)
+function Object3DChannel:on_geometry(fn) end
+
 ---@class tw.ParagraphHandle
 local ParagraphHandle = {}
 
@@ -506,12 +515,27 @@ function StateStack:diffuse() end
 ---`state:draw_primitive_up(primitive, count, vertices)`
 function StateStack:draw_primitive_up(primitive, count, vertices) end
 
+---API 10, inside `object:on_geometry`. Returns the geometry channel's group file name and its
+---zero-based channel index. Surfaces which share a geometry channel report the same pair. Returns nil
+---when the geometry has no resolved group slot or outside the owning callback.
+---
+---`state:geometry()` → string, integer or nil
+function StateStack:geometry() end
+
 ---API 8. Returns the device's maximum anisotropy for 2D texture minification. Returns 1 if anisotropic
 ---minification is unavailable, or 0 if the StateStack has expired. Use it to cap a value for
 ---`MAXANISOTROPY`.
 ---
 ---`state:max_anisotropy()`
 function StateStack:max_anisotropy() end
+
+---API 10, inside `object:on_geometry`. Returns `"main"`, `"radial"`, `"reflection"`, or `"bloom"` for
+---known game passes. Returns `"unknown"` when the call falls outside a recognized pass. Use it to
+---select a pass even when several passes draw the same geometry into the same render target. Returns
+---nil outside the owning geometry callback.
+---
+---`state:render_pass()` → string or nil
+function StateStack:render_pass() end
 
 ---Temporarily changes one render state or a sampler state on pixel sampler 0–15. In `tw.dx.on_frame`
 ---the change takes effect immediately and the StateStack restores saved values before the next
@@ -554,6 +578,15 @@ function StateStack:shader(job) end
 ---@param first integer
 ---@param values number[]
 function StateStack:shader_constants(stage, first, values) end
+
+---API 10, inside `object:on_geometry`. Reads the current fixed-function texture stage before this
+---draw's queued overrides are applied. `stage` is an integer from 0 to 7. The result contains numeric
+---`color_op`, `color_arg1`, `color_arg2`, `alpha_op` and boolean `texture_bound`. A disabled stage can
+---still have a texture bound. Returns nil if the state cannot be read or the callback has ended.
+---
+---`state:texture_stage(stage)` → table or nil
+---@param stage integer
+function StateStack:texture_stage(stage) end
 
 ---@class tw.TabHandle
 local TabHandle = {}
@@ -729,10 +762,11 @@ tw = {}
 ---`tw.alpha(colour, a)` → colour
 function tw.alpha(colour, a) end
 
----The current version is `9`. API 9 adds HLSL jobs and shader bindings. API 8 adds mip filtering,
----anisotropy limits and ImportObject draw channels. API 7 adds individual object draw callbacks. API 6
----adds [`tw.dx`](#twdx). API 5 adds approval for scripts that declare `@requires direct3d`. API 4
----added [`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed) and
+---The current version is `10`. API 10 adds object blend and depth state overrides, per-geometry
+---callbacks and render pass context. API 9 adds HLSL jobs and shader bindings. API 8 adds mip
+---filtering, anisotropy limits and ImportObject draw channels. API 7 adds individual object draw
+---callbacks. API 6 adds [`tw.dx`](#twdx). API 5 adds approval for scripts that declare `@requires
+---direct3d`. API 4 added [`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed) and
 ---[`tw.hud.gradient_polyline`](#twhudgradient_polylinexs-ys-colours-thickness-closed). API 3 added
 ---[menu tabs](#menu-tabs) and [storage](#storage). A script can use it to adapt to an older Tweaker. A
 ---script built with `twllink` also records the version it was written against in its header (`--
@@ -1020,7 +1054,7 @@ function tw.dx.compile_shader_file(name, options) end
 ---Numeric values for the Direct3D operations exposed in this release.
 ---
 ---`tw.dx.constants`
-tw.dx.constants = { ALPHABLENDENABLE = 27, ALPHATESTENABLE = 15, COLORWRITEENABLE = 168, COLORWRITE_RGBA = 15, CULLMODE = 22, CULL_NONE = 1, FILLMODE = 8, FILL_SOLID = 3, FILL_WIREFRAME = 2, FILTER_ANISOTROPIC = 3, FILTER_LINEAR = 2, FILTER_POINT = 1, FOGENABLE = 28, MAGFILTER = 5, MAXANISOTROPY = 10, MINFILTER = 6, MIPFILTER = 7, MULTISAMPLEANTIALIAS = 161, SCISSORTESTENABLE = 174, STENCILENABLE = 52, TRANSFORM_PROJECTION = 3, TRANSFORM_VIEW = 2, TRANSFORM_WORLD = 256, TRIANGLELIST = 4, TRIANGLESTRIP = 5, ZENABLE = 7, ZWRITEENABLE = 14 }
+tw.dx.constants = { ALPHABLENDENABLE = 27, ALPHATESTENABLE = 15, BLENDOP = 171, BLENDOP_ADD = 1, BLENDOP_MAX = 5, BLENDOP_MIN = 4, BLENDOP_REVSUBTRACT = 3, BLENDOP_SUBTRACT = 2, BLEND_DESTALPHA = 7, BLEND_DESTCOLOR = 9, BLEND_INVDESTALPHA = 8, BLEND_INVDESTCOLOR = 10, BLEND_INVSRCALPHA = 6, BLEND_INVSRCCOLOR = 4, BLEND_ONE = 2, BLEND_SRCALPHA = 5, BLEND_SRCALPHASAT = 11, BLEND_SRCCOLOR = 3, BLEND_ZERO = 1, COLORWRITEENABLE = 168, COLORWRITE_RGBA = 15, CULLMODE = 22, CULL_NONE = 1, DESTBLEND = 20, FILLMODE = 8, FILL_SOLID = 3, FILL_WIREFRAME = 2, FILTER_ANISOTROPIC = 3, FILTER_LINEAR = 2, FILTER_POINT = 1, FOGENABLE = 28, MAGFILTER = 5, MAXANISOTROPY = 10, MINFILTER = 6, MIPFILTER = 7, MULTISAMPLEANTIALIAS = 161, SCISSORTESTENABLE = 174, SRCBLEND = 19, STENCILENABLE = 52, TA_DIFFUSE = 0, TA_TEXTURE = 2, TOP_DISABLE = 1, TOP_MODULATE = 4, TOP_MODULATE2X = 5, TOP_SUBTRACT = 10, TRANSFORM_PROJECTION = 3, TRANSFORM_VIEW = 2, TRANSFORM_WORLD = 256, TRIANGLELIST = 4, TRIANGLESTRIP = 5, ZB_FALSE = 0, ZB_TRUE = 1, ZENABLE = 7, ZWRITEENABLE = 14 }
 
 ---API 7. Addresses a concrete Quest3D **3D Object** by group and channel name or by the zero-based
 ---index of the channel within that group. Use an index when names repeat. A subscription waits for its

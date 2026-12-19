@@ -55,8 +55,17 @@ end
 
 local constants = {
     ZENABLE = 7, FILLMODE = 8, ZWRITEENABLE = 14, ALPHATESTENABLE = 15,
+    SRCBLEND = 19, DESTBLEND = 20, BLENDOP = 171,
     CULLMODE = 22, ALPHABLENDENABLE = 27, FOGENABLE = 28, STENCILENABLE = 52,
     COLORWRITEENABLE = 168, SCISSORTESTENABLE = 174, MULTISAMPLEANTIALIAS = 161,
+    ZB_FALSE = 0, ZB_TRUE = 1,
+    BLEND_ZERO = 1, BLEND_ONE = 2,
+    BLEND_SRCCOLOR = 3, BLEND_INVSRCCOLOR = 4, BLEND_SRCALPHA = 5, BLEND_INVSRCALPHA = 6,
+    BLEND_DESTALPHA = 7, BLEND_INVDESTALPHA = 8, BLEND_DESTCOLOR = 9, BLEND_INVDESTCOLOR = 10,
+    BLEND_SRCALPHASAT = 11,
+    BLENDOP_ADD = 1, BLENDOP_SUBTRACT = 2, BLENDOP_REVSUBTRACT = 3, BLENDOP_MIN = 4, BLENDOP_MAX = 5,
+    TOP_DISABLE = 1, TOP_MODULATE = 4, TOP_MODULATE2X = 5, TOP_SUBTRACT = 10,
+    TA_DIFFUSE = 0, TA_TEXTURE = 2,
     CULL_NONE = 1, FILL_WIREFRAME = 2, FILL_SOLID = 3, COLORWRITE_RGBA = 15,
     MAGFILTER = 5, MINFILTER = 6, MIPFILTER = 7, MAXANISOTROPY = 10,
     FILTER_POINT = 1, FILTER_LINEAR = 2, FILTER_ANISOTROPIC = 3,
@@ -68,6 +77,8 @@ local methods = {}
 local tokens = setmetatable({}, { __mode = "k" })
 local state_metatable = { __index = methods, __metatable = false }
 local U32 = 4294967295
+-- Matches d3d_pass::kind. -1 denotes a callback without geometry context.
+local render_passes = { [0] = "unknown", "main", "radial", "reflection", "bloom" }
 
 local jobs = setmetatable({}, { __mode = "k" })
 local job_methods = {}
@@ -167,6 +178,30 @@ function methods:render_state(state, value)
     return C.tw_dx_render_state(tokens[self] or 0, uint(state, "state", U32), uint(value, "value", U32))
 end
 
+function methods:render_pass()
+    return render_passes[C.tw_dx_render_pass(tokens[self] or 0)]
+end
+
+function methods:geometry()
+    local index = ffi.new("int[1]")
+    local file = C.tw_dx_geometry(tokens[self] or 0, index)
+    if file == nil then return nil end
+    return ffi.string(file), tonumber(index[0])
+end
+
+function methods:texture_stage(stage)
+    stage = uint(stage, "texture stage", 7)
+    local values = ffi.new("uint32_t[5]")
+    if C.tw_dx_texture_stage(tokens[self] or 0, stage, values) ~= 0 then return nil end
+    return {
+        color_op = tonumber(values[0]),
+        color_arg1 = tonumber(values[1]),
+        color_arg2 = tonumber(values[2]),
+        alpha_op = tonumber(values[3]),
+        texture_bound = values[4] ~= 0,
+    }
+end
+
 function methods:sampler_state(sampler, state, value)
     return C.tw_dx_sampler_state(tokens[self] or 0, uint(sampler, "sampler", 15),
         uint(state, "state", U32), uint(value, "value", U32))
@@ -216,7 +251,16 @@ function object_methods:on_draw(fn)
     if not object or object.owner ~= owner or C.tw_dx_object_access(owner) == 0 then
         error("on_draw requires this script's approved Direct3D object handle", 2)
     end
-    S.enlist_dx_draw(owner, object.group, object.name, object.index, fn)
+    S.enlist_dx_draw(owner, object.group, object.name, object.index, false, fn)
+end
+
+function object_methods:on_geometry(fn)
+    local owner = caller_owner()
+    local object = objects[self]
+    if not object or object.owner ~= owner or C.tw_dx_geometry_access(owner) == 0 then
+        error("on_geometry requires this script's approved Direct3D object handle and API 10", 2)
+    end
+    S.enlist_dx_draw(owner, object.group, object.name, object.index, true, fn)
 end
 
 local function object3d_ch(group, name_or_index)
@@ -301,6 +345,8 @@ S.api_param_types = {
     ["tw.dx.compile_shader"] = { source = "string", options = "{ profile: 'ps_3_0'|'vs_3_0'|'ps_2_0' }" },
     ["tw.dx.compile_shader_file"] = { name = "string", options = "{ profile: 'ps_3_0'|'vs_3_0'|'ps_2_0' }" },
     ["Object3DChannel:on_draw"] = { fn = "fun(device: any, state: tw.StateStack)" },
+    ["Object3DChannel:on_geometry"] = { fn = "fun(device: any, state: tw.StateStack)" },
+    ["StateStack:texture_stage"] = { stage = "integer" },
     ["StateStack:shader"] = { job = "tw.ShaderJob" },
     ["StateStack:shader_constants"] = { stage = "'vertex'|'pixel'", first = "integer", values = "number[]" },
 }

@@ -241,7 +241,8 @@ void draw_row(tw::lua::script& script, std::size_t index, float width)
         note = script.description;
     }
     const bool has_note = !note.empty();
-    const float on_draw_ms = script.health.average_ms[static_cast<std::size_t>(tw::lua::callback::dx_draw)];
+    const float on_draw_ms = script.health.average_ms[static_cast<std::size_t>(tw::lua::callback::dx_draw)]
+        + script.health.average_ms[static_cast<std::size_t>(tw::lua::callback::dx_geometry)];
     const bool show_draw_timing = state == tw::lua::script_state::running && on_draw_ms >= k_min_draw_timing_ms;
 
     // The chip line is a pill's height, which is taller than a line of text by its padding.

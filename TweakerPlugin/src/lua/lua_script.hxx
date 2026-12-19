@@ -27,9 +27,10 @@ enum class callback : int {
     ui = 8, // a script's own control changed, or its button was clicked (tw.ui, lua_tabs) - on_change / on_click
     dx_frame = 9,
     dx_draw = 10,
+    dx_geometry = 11,
 };
 
-inline constexpr int k_callback_count = 11;
+inline constexpr int k_callback_count = 12;
 
 // The owner number that means "the scripting layer itself, not a script": diagnostics it files, hooks it
 // takes. Every other negative number is not an owner at all.
@@ -61,6 +62,8 @@ inline constexpr int k_direct3d_frame_api = 6;
 inline constexpr int k_direct3d_object_api = 7;
 inline constexpr int k_direct3d_import_object_api = 8;
 inline constexpr int k_direct3d_shader_api = 9;
+inline constexpr int k_direct3d_object_render_state_api = 10;
+inline constexpr int k_direct3d_geometry_api = 10;
 inline constexpr std::string_view k_disable_unsaved_message =
     "Disabled for this session. Could not save scripts.cfg. The script may run again after restart.";
 

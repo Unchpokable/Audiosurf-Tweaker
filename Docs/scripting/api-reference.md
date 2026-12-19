@@ -756,17 +756,66 @@ pass such as a reflection or a preview can invoke the same object again.
 Object StateStack accepts `FILLMODE` (solid or wireframe) and pixel
 sampler `MINFILTER`, `MAGFILTER`, and `MAXANISOTROPY`. API 8 adds
 `MIPFILTER` for point or linear mip filtering, or 0 to disable mip filtering.
-It validates each
-request and applies it before the game's draw after the callback returns
+API 10 adds object overrides for `ALPHABLENDENABLE`, `SRCBLEND`,
+`DESTBLEND`, `BLENDOP`, `ZWRITEENABLE` and `ZENABLE`. Declare
+`@api 10` to use these states in an object callback.
+
+The StateStack validates each request and applies it before the game's draw after the callback returns
 successfully. COM getters inside the callback read the current device state,
 so queued settings become visible to the game's draw later. With several
 subscribers, the last successful request for each state wins in script
 run order. An error drops that handler's requests. The game gets its
-previous values back after each draw.
+previous values back after each draw. If the device rejects a queued
+change, the plugin restores any earlier changes and draws with the game's state.
+
+For translucent material on a stock object, bind a pixel shader that
+writes an alpha value and enable blending around the object draw. To
+keep the game's depth test and draw order, leave `ZENABLE` unchanged.
+Set `ZWRITEENABLE` to 0 if the transparent surface should leave the
+depth buffer as it was. Layers still blend in the order Quest3D draws them.
 
 An object callback has a borrowed device pointer for queries.
 `state:diffuse()` and `state:draw_primitive_up(...)` are frame operations.
 The game's original draw proceeds regardless of the Lua return value.
+
+### `object:on_geometry(fn)`
+
+API 10. Registers `fn(device, state)` at script load or in `tw.on_ready`.
+The callback runs for each supported geometry stream inside the object.
+Quest3D has set up the material and texture stages by this point.
+It can still cull the geometry, and it sets the FVF and vertex streams
+inside the geometry renderer.
+
+An `on_draw` callback still runs once per object execution. Its queued
+settings are the defaults for all the geometry in that execution.
+Successful `on_geometry` requests override those defaults for their
+own geometry, in script run order. Both scopes restore the original
+device settings at the end of each draw. The script timing badge
+includes both callbacks.
+
+### `state:render_pass()` → string or nil
+
+API 10, inside `object:on_geometry`. Returns `"main"`, `"radial"`,
+`"reflection"`, or `"bloom"` for known game passes. Returns
+`"unknown"` when the call falls outside a recognized pass.
+Use it to select a pass even when several passes draw the same geometry
+into the same render target. Returns nil outside the owning geometry callback.
+
+### `state:geometry()` → string, integer or nil
+
+API 10, inside `object:on_geometry`. Returns the geometry channel's
+group file name and its zero-based channel index. Surfaces which share a
+geometry channel report the same pair. Returns nil when the geometry
+has no resolved group slot or outside the owning callback.
+
+### `state:texture_stage(stage)` → table or nil
+
+API 10, inside `object:on_geometry`. Reads the current fixed-function
+texture stage before this draw's queued overrides are applied.
+`stage` is an integer from 0 to 7. The result contains numeric
+`color_op`, `color_arg1`, `color_arg2`, `alpha_op` and boolean
+`texture_bound`. A disabled stage can still have a texture bound.
+Returns nil if the state cannot be read or the callback has ended.
 
 ```lua
 local dx = tw.dx
@@ -810,6 +859,13 @@ StateStack restores saved values before the next callback, including on
 a Lua error. In `object:on_draw` success means the request was queued for
 the object's draw. These methods return a signed HRESULT and return a
 negative value after the StateStack has expired.
+
+With API 10, object `render_state` accepts 0 or 1 for the blend and
+depth-write switches, and `ZB_FALSE` or `ZB_TRUE` for `ZENABLE`.
+`SRCBLEND` and `DESTBLEND` accept the listed blend factors, with
+`BLEND_SRCALPHASAT` available for the source only. Non-additive blend
+operations require device support. Unsupported object selectors return
+`E_NOTIMPL`, and invalid values return `E_INVALIDARG`.
 
 ### `state:max_anisotropy()`
 
@@ -902,6 +958,33 @@ Numeric values for the Direct3D operations exposed in this release.
 
 Render state selectors. Use 0 and 1 for the corresponding off and on
 values. Multisample antialiasing needs a multisampled render target.
+
+### `tw.dx.constants.ZB_FALSE` / `tw.dx.constants.ZB_TRUE`
+
+API 10. Off and on values for `ZENABLE`.
+
+### `tw.dx.constants.SRCBLEND` / `tw.dx.constants.DESTBLEND` / `tw.dx.constants.BLENDOP`
+
+API 10. Select the source factor, destination factor and operation used
+when `ALPHABLENDENABLE` is set.
+
+### `tw.dx.constants.BLEND_ZERO` / `tw.dx.constants.BLEND_ONE` / `tw.dx.constants.BLEND_SRCCOLOR` / `tw.dx.constants.BLEND_INVSRCCOLOR`
+### `tw.dx.constants.BLEND_SRCALPHA` / `tw.dx.constants.BLEND_INVSRCALPHA` / `tw.dx.constants.BLEND_DESTALPHA` / `tw.dx.constants.BLEND_INVDESTALPHA`
+### `tw.dx.constants.BLEND_DESTCOLOR` / `tw.dx.constants.BLEND_INVDESTCOLOR` / `tw.dx.constants.BLEND_SRCALPHASAT`
+
+API 10. Blend factors. Use `BLEND_SRCALPHA` with `BLEND_INVSRCALPHA`
+for standard alpha blending. Use `BLEND_SRCALPHASAT` only with `SRCBLEND`.
+
+### `tw.dx.constants.BLENDOP_ADD` / `tw.dx.constants.BLENDOP_SUBTRACT` / `tw.dx.constants.BLENDOP_REVSUBTRACT` / `tw.dx.constants.BLENDOP_MIN` / `tw.dx.constants.BLENDOP_MAX`
+
+API 10. Operations that combine the source and destination colors.
+Operations other than `BLENDOP_ADD` depend on the device.
+
+### `tw.dx.constants.TOP_DISABLE` / `tw.dx.constants.TOP_MODULATE` / `tw.dx.constants.TOP_MODULATE2X` / `tw.dx.constants.TOP_SUBTRACT`
+### `tw.dx.constants.TA_DIFFUSE` / `tw.dx.constants.TA_TEXTURE`
+
+API 10. Fixed-function texture-stage operations and arguments used
+when examining `state:texture_stage(stage)`.
 
 ### `tw.dx.constants.CULLMODE` / `tw.dx.constants.FILLMODE` / `tw.dx.constants.COLORWRITEENABLE`
 ### `tw.dx.constants.CULL_NONE` / `tw.dx.constants.FILL_SOLID` / `tw.dx.constants.FILL_WIREFRAME` / `tw.dx.constants.COLORWRITE_RGBA`
@@ -1011,7 +1094,9 @@ not resolve".
 
 ### `tw.api_version` → number
 
-The current version is `9`. API 9 adds HLSL jobs and shader bindings. API 8 adds mip filtering,
+The current version is `10`. API 10 adds object blend and depth state overrides,
+per-geometry callbacks and render pass context.
+API 9 adds HLSL jobs and shader bindings. API 8 adds mip filtering,
 anisotropy limits and ImportObject draw channels. API 7 adds individual object draw callbacks.
 API 6 adds [`tw.dx`](#twdx). API 5 adds approval for scripts
 that declare `@requires direct3d`. API 4 added [`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed)
