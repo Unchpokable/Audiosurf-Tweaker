@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -130,6 +131,47 @@ namespace TweakerCore.Tests
             Assert.Throws<InvalidDataException>(() =>
                 UpdateBundle.Extract(archive, Path.Combine(_root, "stage"), Release("v1.0.1"), CancellationToken.None));
             Assert.That(File.Exists(Path.Combine(_root, "unexpected.txt")), Is.False);
+        }
+
+        [Test]
+        public async Task WaitingForInstallLockAcquiresItAfterThePreviousHolderReleases()
+        {
+            using var held = _service.AcquireInstallLock();
+            var release = Task.Run(async () =>
+            {
+                await Task.Delay(150);
+                held.Dispose();
+            });
+
+            var timer = Stopwatch.StartNew();
+            using var acquired = _service.AcquireInstallLock(TimeSpan.FromSeconds(5));
+
+            Assert.That(timer.ElapsedMilliseconds, Is.GreaterThanOrEqualTo(100));
+            await release;
+        }
+
+        [Test]
+        public void WaitingForInstallLockTimesOutWhileTheLockIsStillHeld()
+        {
+            using var held = _service.AcquireInstallLock();
+            var timer = Stopwatch.StartNew();
+
+            var error = Assert.Throws<IOException>(() =>
+                _service.AcquireInstallLock(TimeSpan.FromMilliseconds(250)));
+
+            Assert.That(timer.ElapsedMilliseconds, Is.GreaterThanOrEqualTo(250));
+            Assert.That(error.Message, Does.Contain("install.lock"));
+        }
+
+        [Test]
+        public void AcquireInstallLockWithoutTimeoutDoesNotWait()
+        {
+            using var held = _service.AcquireInstallLock();
+            var timer = Stopwatch.StartNew();
+
+            Assert.Throws<IOException>(() => _service.AcquireInstallLock());
+
+            Assert.That(timer.ElapsedMilliseconds, Is.LessThan(1000));
         }
 
         [Test]

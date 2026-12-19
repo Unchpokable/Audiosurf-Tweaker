@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -38,13 +39,33 @@ namespace TweakerCore.Updates
         public string WorkerPath => UpdateFiles.Within(PackageRoot, UpdateBundle.Executable);
         public bool HasPendingUpdate => ReadJournal()?.State is Pending or Applying;
 
-        public IDisposable AcquireInstallLock()
+        public IDisposable AcquireInstallLock() => AcquireInstallLock(TimeSpan.Zero);
+
+        public IDisposable AcquireInstallLock(TimeSpan timeout)
         {
+            if (timeout < TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(timeout));
+
             Directory.CreateDirectory(Work);
 
             var path = UpdateFiles.Within(Work, "install.lock");
-            return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            var timer = Stopwatch.StartNew();
+
+            while (true)
+            {
+                try
+                {
+                    return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (IOException error) when (IsSharingViolation(error) && timer.Elapsed < timeout)
+                {
+                    Thread.Sleep(100);
+                }
+            }
         }
+
+        private static bool IsSharingViolation(IOException error) =>
+            error.HResult == unchecked((int)0x80070020) || error.HResult == unchecked((int)0x80070021);
 
         public void VerifyWorker()
         {

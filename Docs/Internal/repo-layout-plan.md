@@ -378,6 +378,28 @@ Deploy и клиент проверяют комплект обязательн�
 В UiStand на манифесте из Deploy проверены канал Nightly и доступность `Check now`.
 Первый обновляемый Nightly ждёт синхронизации workflow и новой публикации.
 
+18.12.2026, ветка `fix/autoupdater`. Исправлена гонка `install.lock` между закрывающимся
+Tweaker и его update-воркером. `Close()` останавливал диспетчер Avalonia до выполнения
+продолжения после `await` в `finally`, поэтому старый процесс держал lock до своего
+завершения, а воркер падал на единственной попытке `AcquireInstallLock`. UI теперь
+отпускает lock синхронно после `Queue`, до `Close`, и освобождает его до первого `await`
+в `finally`; воркер ждёт освобождения lock до 15 с, как и single-instance mutex.
+`UpdateServiceTests` — 17/17 (три новых: ожидание до освобождения, таймаут, немедленный
+путь UI). Отдельный стенд на Avalonia 12.0.5 подтвердил пропуск продолжения после `Close()`.
+Managed-сборка TweakerUI успешна; `TweakerPlugin` в этой среде не собирался (CMake
+configure не прошёл). Полный `TweakerCore.Tests` — 319/330: 11 ошибок окружения
+(не находится `libSkiaSharp` в выводе тестов и каталог `TweakerPlugin/assets/shaders`).
+Ждёт проверки владельцем: обновление из приложения на следующую Nightly должно завершиться
+без окна `Tweaker could not finish the update`, с сообщением `Tweaker updated`.
+
+18.12.2026, полная сборка. `git submodule status` показывал `Quest3D-SDK` с `-`:
+он помечен `update = none`, поэтому `git submodule update --init --recursive` его
+намеренно пропускает; доступ git к `Audiosurf-Tweaker/Quest3D-SDK` при этом был.
+Явный `git -c submodule.TweakerPlugin/Quest3D-SDK.update=checkout submodule update --init -- TweakerPlugin/Quest3D-SDK`
+поставил закреплённый `2228564`; после этого `Scripts/Deploy.ps1` прошёл полностью:
+134 файла, 327,9 МБ, `TweakerPlugin.dll` в `PluginPayload/channels`, манифест содержит
+все обязательные компоненты.
+
 ### 4.5 Секреты и права (одно место)
 
 | Секрет | Где | Зачем | Срок |

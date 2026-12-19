@@ -256,6 +256,12 @@ namespace TweakerUI.ViewModels
 
                 CanCancelUpdate = false;
                 await Task.Run(() => _updates.Queue(restore, operation.Token), operation.Token);
+
+                // The dispatcher stops inside Close(), so a Dispose in the finally block may never run.
+                // Release the lock while the window still exists and the continuation is guaranteed.
+                installLock.Dispose();
+                installLock = null;
+
                 AppShell.MainWindow?.Close();
             }
             catch (OperationCanceledException) when (operation.IsCancellationRequested)
@@ -274,6 +280,9 @@ namespace TweakerUI.ViewModels
             {
                 if (installLock != null)
                 {
+                    installLock.Dispose();
+                    installLock = null;
+
                     try
                     {
                         await Task.Run(_updates.CleanFinishedFiles);
@@ -281,10 +290,6 @@ namespace TweakerUI.ViewModels
                     catch (Exception error)
                     {
                         Logger.Log("Updates", error.Message);
-                    }
-                    finally
-                    {
-                        installLock.Dispose();
                     }
                 }
 
