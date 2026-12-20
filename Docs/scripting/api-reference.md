@@ -793,6 +793,20 @@ own geometry, in script run order. Both scopes restore the original
 device settings at the end of each draw. The script timing badge
 includes both callbacks.
 
+### `object:on_postprocess(fn)`
+
+API 10. Registers `fn(state)` at script load or in `tw.on_ready`.
+The callback runs after the road for each successful indexed triangle draw
+of this object in the supported main traffic branch. Road reflections and
+other passes are skipped. The host skips the callback if the color target,
+depth surface or viewport changed. Up to 256 source draws per frame can
+queue an effect. Set the base material in `on_draw` or `on_geometry`.
+
+Inside this callback, `state:geometry()` identifies the original mesh.
+Use `state:shader_pair` with `transforms` to bind the captured matrices,
+then `state:draw_effect` to draw your own geometry. The game's vertex and
+index buffers are scoped to the source draw.
+
 ### `state:render_pass()` → string or nil
 
 API 10, inside `object:on_geometry`. Returns `"main"`, `"radial"`,
@@ -800,10 +814,11 @@ API 10, inside `object:on_geometry`. Returns `"main"`, `"radial"`,
 `"unknown"` when the call falls outside a recognized pass.
 Use it to select a pass even when several passes draw the same geometry
 into the same render target. Returns nil outside the owning geometry callback.
+Inside `on_postprocess`, returns the source traffic draw's `"unknown"` label.
 
 ### `state:geometry()` → string, integer or nil
 
-API 10, inside `object:on_geometry`. Returns the geometry channel's
+API 10, inside `object:on_geometry` or `object:on_postprocess`. Returns the geometry channel's
 group file name and its zero-based channel index. Surfaces which share a
 geometry channel report the same pair. Returns nil when the geometry
 has no resolved group slot or outside the owning callback.
@@ -887,8 +902,12 @@ temporary state before returning.
 
 ### `state:capture_mask(target, depth)` → HRESULT
 
-API 10. From `object:on_geometry` in the recognized `main` pass, queues a
-white silhouette of the game's indexed triangle draw into the script's target.
+API 10. From `object:on_geometry` in the recognized `main` pass or main
+traffic branch, queues a white silhouette of the game's indexed triangle
+draw into the script's target. The traffic branch still reports `"unknown"`
+from `render_pass()`. The game can draw the same mesh for a block and its
+road reflection. Select the block's object channel when subscribing. Capture
+is rejected in the road reflection branch and in other unrecognized passes.
 The target must match the full size of the active game target, for example
 `tw.dx.create_render_target { scale = 100 }`. The game draws first, then the
 mask uses the same buffers and draw arguments while they are still bound. This
@@ -946,6 +965,13 @@ and `color` fields. The color uses D3D9 ARGB byte order.
 API 9. Creates a `D3DMATRIX[1]` output buffer for `GetTransform`.
 After a successful call, read `matrix[0].m[row][column]` with zero-based
 indices.
+
+### `tw.dx.structs.effect_vertices(count)`
+
+API 10. Creates a zero-initialized array with up to 3072 object-space vertices
+for `state:draw_effect`. Indices start at zero. Each vertex has the fields
+`x`, `y`, `z`, `nx`, `ny`, `nz`, `u` and `v`, corresponding to
+`POSITION0`, `NORMAL0` and `TEXCOORD0`.
 
 ### `state:render_state(state, value)` / `state:sampler_state(sampler, state, value)`
 
@@ -1036,7 +1062,7 @@ subscriber for each stage supplies both its binding and its constants.
 
 ### `state:shader_pair(vertex, pixel, options)` → HRESULT
 
-API 10, inside `object:on_geometry`. Queues a `vs_3_0` and a `ps_3_0`
+API 10. Inside `object:on_geometry`, queues a `vs_3_0` and a `ps_3_0`
 ShaderJob as a single replacement for an indexed triangle draw. The host
 checks the actual FVF at the draw and supports `XYZ | NORMAL`, with optional
 additional FVF fields. The shader must declare matching inputs and compatible
@@ -1056,6 +1082,21 @@ is unavailable or has the wrong profile returns a failing HRESULT before any
 new pair is queued. If the device cannot read the inputs or apply the pair at
 draw time, it draws with the previous shaders and constants. It restores
 shader bindings and changed registers after submission.
+
+In `object:on_postprocess`, the pair and constants apply to subsequent
+`state:draw_effect` calls inside this callback. The transform block uses
+the matrices captured from the originating draw. The callback can choose
+a different valid pair for another effect draw.
+
+### `state:draw_effect(vertices)` → HRESULT
+
+API 10, inside `object:on_postprocess`. Draws the whole
+`tw.dx.structs.effect_vertices` array as a non-empty triangle list.
+Select a shader pair first. The call submits immediately with depth testing
+and read-only depth, then restores the device state. It defaults to
+straight alpha blending, no culling and RGB writes. Use `state:render_state`
+to change the blend factors, blend operation, blend enable or culling for
+the effect. Other state changes are refused in this callback.
 
 ### `state:draw_primitive_up(primitive, count, vertices)`
 
@@ -1111,6 +1152,11 @@ when examining `state:texture_stage(stage)`.
 Render state selectors and their matching values for drawing without
 culling, filling solid or wireframe triangles, and writing all RGBA channels.
 The wireframe constant was added in API 7.
+
+### `tw.dx.constants.CULL_CW` / `tw.dx.constants.CULL_CCW`
+
+API 10. Culls clockwise or counterclockwise triangles when setting
+`CULLMODE` for `state:draw_effect`.
 
 ### `tw.dx.constants.MAGFILTER` / `tw.dx.constants.MINFILTER` / `tw.dx.constants.MIPFILTER` / `tw.dx.constants.MAXANISOTROPY`
 ### `tw.dx.constants.FILTER_POINT` / `tw.dx.constants.FILTER_LINEAR` / `tw.dx.constants.FILTER_ANISOTROPIC`

@@ -10,7 +10,8 @@ void shutdown() noexcept;
 void drop_owner(int owner) noexcept;
 [[nodiscard]] bool dispatching() noexcept;
 [[nodiscard]] bool is_object(A3d_Channel* channel, int api_version) noexcept;
-bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::uint64_t order, bool per_geometry = false) noexcept;
+enum class draw_callback { object, geometry, postprocess };
+bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::uint64_t order, draw_callback kind) noexcept;
 void unsubscribe_draw(A3d_Channel* channel, int id) noexcept;
 void reorder_draw(A3d_Channel* channel, int id, std::uint64_t order) noexcept;
 } // namespace tw::lua::d3d
@@ -48,5 +49,6 @@ HRESULT tw_dx_shader_pair(std::uint64_t token, int vertex_id, int pixel_id, int 
     UINT pixel_first, const float* pixel_values, UINT pixel_count) noexcept;
 HRESULT tw_dx_diffuse(std::uint64_t token) noexcept;
 HRESULT tw_dx_draw_up(std::uint64_t token, DWORD primitive, UINT count, const void* vertices) noexcept;
+HRESULT tw_dx_draw_effect(std::uint64_t token, const void* vertices, UINT count) noexcept;
 }
 } // namespace tw::lua::api

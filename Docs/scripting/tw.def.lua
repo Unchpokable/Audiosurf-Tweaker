@@ -439,6 +439,16 @@ function Object3DChannel:on_draw(fn) end
 ---@param fn fun(device: any, state: tw.StateStack)
 function Object3DChannel:on_geometry(fn) end
 
+---API 10. Registers `fn(state)` at script load or in `tw.on_ready`. The callback runs after the road
+---for each successful indexed triangle draw of this object in the supported main traffic branch. Road
+---reflections and other passes are skipped. The host skips the callback if the color target, depth
+---surface or viewport changed. Up to 256 source draws per frame can queue an effect. Set the base
+---material in `on_draw` or `on_geometry`.
+---
+---`object:on_postprocess(fn)`
+---@param fn fun(state: tw.StateStack)
+function Object3DChannel:on_postprocess(fn) end
+
 ---@class tw.ParagraphHandle
 local ParagraphHandle = {}
 
@@ -523,8 +533,11 @@ local StateStack = {}
 ---@param target tw.RenderTarget|nil
 function StateStack:bind_texture(sampler, target) end
 
----API 10. From `object:on_geometry` in the recognized `main` pass, queues a white silhouette of the
----game's indexed triangle draw into the script's target. The target must match the full size of the
+---API 10. From `object:on_geometry` in the recognized `main` pass or main traffic branch, queues a
+---white silhouette of the game's indexed triangle draw into the script's target. The traffic branch
+---still reports `"unknown"` from `render_pass()`. The game can draw the same mesh for a block and its
+---road reflection. Select the block's object channel when subscribing. Capture is rejected in the road
+---reflection branch and in other unrecognized passes. The target must match the full size of the
 ---active game target, for example `tw.dx.create_render_target { scale = 100 }`. The game draws first,
 ---then the mask uses the same buffers and draw arguments while they are still bound. This supports
 ---fixed-function `XYZ` geometry without alpha testing. A successful Lua callback can request up to
@@ -549,6 +562,15 @@ function StateStack:clear_target(color) end
 ---`state:diffuse()`
 function StateStack:diffuse() end
 
+---API 10, inside `object:on_postprocess`. Draws the whole `tw.dx.structs.effect_vertices` array as a
+---non-empty triangle list. Select a shader pair first. The call submits immediately with depth testing
+---and read-only depth, then restores the device state. It defaults to straight alpha blending, no
+---culling and RGB writes. Use `state:render_state` to change the blend factors, blend operation, blend
+---enable or culling for the effect. Other state changes are refused in this callback.
+---
+---`state:draw_effect(vertices)` → HRESULT
+function StateStack:draw_effect(vertices) end
+
 ---API 10, inside `tw.dx.on_frame`. Draws a quad over the current viewport with UVs from 0 to 1. Uses
 ---the pixel shader selected by `state:shader` in the current scope, or a fixed-function copy from
 ---sampler 0. Depth, stencil, alpha testing, scissor, fog and culling are disabled for the quad. Blend
@@ -564,9 +586,9 @@ function StateStack:draw_fullscreen() end
 ---`state:draw_primitive_up(primitive, count, vertices)`
 function StateStack:draw_primitive_up(primitive, count, vertices) end
 
----API 10, inside `object:on_geometry`. Returns the geometry channel's group file name and its
----zero-based channel index. Surfaces which share a geometry channel report the same pair. Returns nil
----when the geometry has no resolved group slot or outside the owning callback.
+---API 10, inside `object:on_geometry` or `object:on_postprocess`. Returns the geometry channel's group
+---file name and its zero-based channel index. Surfaces which share a geometry channel report the same
+---pair. Returns nil when the geometry has no resolved group slot or outside the owning callback.
 ---
 ---`state:geometry()` → string, integer or nil
 function StateStack:geometry() end
@@ -592,7 +614,8 @@ function StateStack:max_anisotropy() end
 ---API 10, inside `object:on_geometry`. Returns `"main"`, `"radial"`, `"reflection"`, or `"bloom"` for
 ---known game passes. Returns `"unknown"` when the call falls outside a recognized pass. Use it to
 ---select a pass even when several passes draw the same geometry into the same render target. Returns
----nil outside the owning geometry callback.
+---nil outside the owning geometry callback. Inside `on_postprocess`, returns the source traffic draw's
+---`"unknown"` label.
 ---
 ---`state:render_pass()` → string or nil
 function StateStack:render_pass() end
@@ -639,7 +662,7 @@ function StateStack:shader(job) end
 ---@param values number[]
 function StateStack:shader_constants(stage, first, values) end
 
----API 10, inside `object:on_geometry`. Queues a `vs_3_0` and a `ps_3_0` ShaderJob as a single
+---API 10. Inside `object:on_geometry`, queues a `vs_3_0` and a `ps_3_0` ShaderJob as a single
 ---replacement for an indexed triangle draw. The host checks the actual FVF at the draw and supports
 ---`XYZ | NORMAL`, with optional additional FVF fields. The shader must declare matching inputs and
 ---compatible vertex-to-pixel semantics. The last successful pair request for this geometry supplies
@@ -1147,7 +1170,7 @@ function tw.dx.compile_shader_file(name, options) end
 ---Numeric values for the Direct3D operations exposed in this release.
 ---
 ---`tw.dx.constants`
-tw.dx.constants = { ADDRESSU = 1, ADDRESSV = 2, ADDRESS_CLAMP = 3, ALPHABLENDENABLE = 27, ALPHATESTENABLE = 15, BLENDOP = 171, BLENDOP_ADD = 1, BLENDOP_MAX = 5, BLENDOP_MIN = 4, BLENDOP_REVSUBTRACT = 3, BLENDOP_SUBTRACT = 2, BLEND_DESTALPHA = 7, BLEND_DESTCOLOR = 9, BLEND_INVDESTALPHA = 8, BLEND_INVDESTCOLOR = 10, BLEND_INVSRCALPHA = 6, BLEND_INVSRCCOLOR = 4, BLEND_ONE = 2, BLEND_SRCALPHA = 5, BLEND_SRCALPHASAT = 11, BLEND_SRCCOLOR = 3, BLEND_ZERO = 1, COLORWRITEENABLE = 168, COLORWRITE_RGBA = 15, CULLMODE = 22, CULL_NONE = 1, DESTBLEND = 20, FILLMODE = 8, FILL_SOLID = 3, FILL_WIREFRAME = 2, FILTER_ANISOTROPIC = 3, FILTER_LINEAR = 2, FILTER_NONE = 0, FILTER_POINT = 1, FMT_A8R8G8B8 = 21, FMT_X8R8G8B8 = 22, FOGENABLE = 28, MAGFILTER = 5, MAXANISOTROPY = 10, MINFILTER = 6, MIPFILTER = 7, MULTISAMPLEANTIALIAS = 161, SCISSORTESTENABLE = 174, SRCBLEND = 19, STENCILENABLE = 52, TA_DIFFUSE = 0, TA_TEXTURE = 2, TOP_DISABLE = 1, TOP_MODULATE = 4, TOP_MODULATE2X = 5, TOP_SUBTRACT = 10, TRANSFORM_PROJECTION = 3, TRANSFORM_VIEW = 2, TRANSFORM_WORLD = 256, TRIANGLELIST = 4, TRIANGLESTRIP = 5, ZB_FALSE = 0, ZB_TRUE = 1, ZENABLE = 7, ZWRITEENABLE = 14 }
+tw.dx.constants = { ADDRESSU = 1, ADDRESSV = 2, ADDRESS_CLAMP = 3, ALPHABLENDENABLE = 27, ALPHATESTENABLE = 15, BLENDOP = 171, BLENDOP_ADD = 1, BLENDOP_MAX = 5, BLENDOP_MIN = 4, BLENDOP_REVSUBTRACT = 3, BLENDOP_SUBTRACT = 2, BLEND_DESTALPHA = 7, BLEND_DESTCOLOR = 9, BLEND_INVDESTALPHA = 8, BLEND_INVDESTCOLOR = 10, BLEND_INVSRCALPHA = 6, BLEND_INVSRCCOLOR = 4, BLEND_ONE = 2, BLEND_SRCALPHA = 5, BLEND_SRCALPHASAT = 11, BLEND_SRCCOLOR = 3, BLEND_ZERO = 1, COLORWRITEENABLE = 168, COLORWRITE_RGBA = 15, CULLMODE = 22, CULL_CCW = 3, CULL_CW = 2, CULL_NONE = 1, DESTBLEND = 20, FILLMODE = 8, FILL_SOLID = 3, FILL_WIREFRAME = 2, FILTER_ANISOTROPIC = 3, FILTER_LINEAR = 2, FILTER_NONE = 0, FILTER_POINT = 1, FMT_A8R8G8B8 = 21, FMT_X8R8G8B8 = 22, FOGENABLE = 28, MAGFILTER = 5, MAXANISOTROPY = 10, MINFILTER = 6, MIPFILTER = 7, MULTISAMPLEANTIALIAS = 161, SCISSORTESTENABLE = 174, SRCBLEND = 19, STENCILENABLE = 52, TA_DIFFUSE = 0, TA_TEXTURE = 2, TOP_DISABLE = 1, TOP_MODULATE = 4, TOP_MODULATE2X = 5, TOP_SUBTRACT = 10, TRANSFORM_PROJECTION = 3, TRANSFORM_VIEW = 2, TRANSFORM_WORLD = 256, TRIANGLELIST = 4, TRIANGLESTRIP = 5, ZB_FALSE = 0, ZB_TRUE = 1, ZENABLE = 7, ZWRITEENABLE = 14 }
 
 ---API 10. Declares a script-owned, sampleable 2D color target. Use `{width = 320, height = 180}` for
 ---absolute pixels or `{scale = 50}` for a percentage from 1 to 100 of the current render target's
@@ -1190,6 +1213,13 @@ tw.dx.structs = {}
 ---
 ---`tw.dx.structs.dword()`
 function tw.dx.structs.dword() end
+
+---API 10. Creates a zero-initialized array with up to 3072 object-space vertices for
+---`state:draw_effect`. Indices start at zero. Each vertex has the fields `x`, `y`, `z`, `nx`, `ny`,
+---`nz`, `u` and `v`, corresponding to `POSITION0`, `NORMAL0` and `TEXCOORD0`.
+---
+---`tw.dx.structs.effect_vertices(count)`
+function tw.dx.structs.effect_vertices(count) end
 
 ---API 9. Creates a `D3DMATRIX[1]` output buffer for `GetTransform`. After a successful call, read
 ---`matrix[0].m[row][column]` with zero-based indices.

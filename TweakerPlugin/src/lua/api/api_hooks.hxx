@@ -28,7 +28,7 @@ int tw_on_call(int owner, const char* group, const char* name, int after, int* o
 
 // Same, by channel index.
 int tw_on_call_at(int owner, const char* group, int index, int after, int* out) noexcept;
-int tw_dx_on_draw(int owner, const char* group, const char* name, int index, int per_geometry) noexcept;
+int tw_dx_on_draw(int owner, const char* group, const char* name, int index, int mode) noexcept;
 
 // Takes a channel out of the graph: its CallChannel is intercepted and the engine's own handler is
 // never run. The channel keeps its place in the graph and its parents keep calling it - they simply

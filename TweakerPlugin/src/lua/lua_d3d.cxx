@@ -30,6 +30,7 @@ namespace targets = tw::lua::d3d_target;
 namespace groups = tw::engine::groups;
 namespace log = tw::lua::log;
 namespace shader = tw::lua::shader;
+using tw::lua::d3d::draw_callback;
 
 constexpr GUID k_object { 0x10C20C0A, 0x7A55, 0x4084, { 0x86, 0x76, 0x95, 0xE5, 0x69, 0x9B, 0xCE, 0xC2 } };
 constexpr GUID k_import_object { 0x624FAFE1, 0x326D, 0x4444, { 0x87, 0x68, 0xD0, 0xD4, 0x05, 0xFE, 0x0D, 0x23 } };
@@ -41,6 +42,8 @@ constexpr UINT k_vertex_registers = 256;
 constexpr UINT k_pixel_registers = 224;
 constexpr D3DTRANSFORMSTATETYPE k_scene_transforms[] { D3DTS_WORLD, D3DTS_VIEW, D3DTS_PROJECTION };
 constexpr UINT k_scene_transform_registers = static_cast<UINT>(std::size(k_scene_transforms) * 4);
+constexpr UINT k_max_effect_vertices = 3072;
+constexpr std::size_t k_max_postprocess_draws = 256;
 
 struct render_state_rule {
     DWORD state;
@@ -186,6 +189,7 @@ struct draw_settings {
     std::unique_ptr<shader_settings> shaders;
     std::unique_ptr<geometry_material> material;
     mask_requests masks;
+    A3d_Channel* postprocess_geometry = nullptr;
 
     shader_settings& shader_state() noexcept
     {
@@ -269,7 +273,7 @@ struct draw_settings {
 struct draw_subscriber {
     int id;
     std::uint64_t order;
-    bool per_geometry = false;
+    draw_callback kind = draw_callback::object;
 };
 
 struct object_binding {
@@ -278,6 +282,7 @@ struct object_binding {
     groups::generation generation;
     std::shared_ptr<std::vector<draw_subscriber>> subscribers;
     std::size_t geometry_subscribers = 0;
+    std::size_t postprocess_subscribers = 0;
 };
 
 struct object_context {
@@ -286,6 +291,24 @@ struct object_context {
     draw_settings settings;
     bool collected = false;
     bool has_geometry_subscribers = false;
+    bool has_postprocess_subscribers = false;
+};
+
+struct release_surface {
+    void operator()(IDirect3DSurface9* surface) const noexcept { surface->Release(); }
+};
+
+struct postprocess_targets {
+    std::unique_ptr<IDirect3DSurface9, release_surface> color;
+    std::unique_ptr<IDirect3DSurface9, release_surface> depth;
+    D3DVIEWPORT9 viewport {};
+};
+
+struct postprocess_draw {
+    std::shared_ptr<const std::vector<draw_subscriber>> subscribers;
+    std::array<float, k_scene_transform_registers * 4> transforms;
+    std::array<char, MAX_PATH> group;
+    int geometry_index;
 };
 
 struct frame_context {
@@ -296,6 +319,7 @@ struct frame_context {
     bool diffuse = false;
     draw_settings* object_settings = nullptr;
     A3d_Channel* geometry = nullptr;
+    const postprocess_draw* postprocess = nullptr;
     draw_settings pending;
     shader::binding bound_shaders;
     std::array<int, k_pixel_samplers> sampled_targets {};
@@ -313,6 +337,12 @@ struct target_pass {
         , saved_diffuse(diffuse)
     {
     }
+};
+
+struct effect_vertex {
+    float x, y, z;
+    float nx, ny, nz;
+    float u, v;
 };
 
 struct diffuse_vertex {
@@ -345,6 +375,12 @@ bool g_warned_material = false;
 
 std::vector<std::unique_ptr<object_binding>> g_objects;
 std::size_t g_geometry_subscriptions = 0;
+std::size_t g_postprocess_subscriptions = 0;
+std::array<postprocess_draw, k_max_postprocess_draws> g_postprocess_draws;
+std::size_t g_postprocess_count = 0;
+postprocess_targets g_postprocess_targets;
+bool g_warned_postprocess_limit = false;
+bool g_warned_postprocess_target = false;
 
 thread_local bool g_in_engine_pass = false;
 thread_local frame_context* g_context = nullptr;
@@ -407,6 +443,7 @@ void wrap_object(A3d_Channel* channel, void* edx, void* user, shim::original_cal
     const auto* binding = static_cast<const object_binding*>(user);
     object_context context { binding->subscribers, g_device_epoch };
     context.has_geometry_subscribers = binding->geometry_subscribers != 0;
+    context.has_postprocess_subscribers = binding->postprocess_subscribers != 0;
     auto* const previous = std::exchange(g_object, &context);
     original(channel, edx);
     g_object = previous;
@@ -420,11 +457,12 @@ void collect_draw_settings(
     context.geometry = geometry;
     g_context = &context;
 
+    const auto kind = geometry != nullptr ? draw_callback::geometry : draw_callback::object;
     for(const auto& subscriber : *object.subscribers) {
         if(object.epoch != g_device_epoch) {
             break;
         }
-        if(subscriber.per_geometry == (geometry != nullptr)) {
+        if(subscriber.kind == kind) {
             tw::lua::sched::dispatch_dx_draw(subscriber.id, device);
             close_callback(context);
         }
@@ -467,6 +505,109 @@ bool read_scene_transforms(IDirect3DDevice9* device, std::span<float, k_scene_tr
         std::memcpy(values.data() + i * 16, &transform, sizeof(transform));
     }
     return std::ranges::all_of(values, [](float value) { return std::isfinite(value); });
+}
+
+void clear_postprocess() noexcept
+{
+    for(auto& draw : std::span(g_postprocess_draws).first(g_postprocess_count)) {
+        draw.subscribers.reset();
+    }
+    g_postprocess_count = 0;
+    g_postprocess_targets = {};
+}
+
+bool read_postprocess_targets(IDirect3DDevice9* device, postprocess_targets& targets) noexcept
+{
+    IDirect3DSurface9* color = nullptr;
+    IDirect3DSurface9* depth = nullptr;
+    const HRESULT color_result = device->GetRenderTarget(0, &color);
+    const HRESULT depth_result = device->GetDepthStencilSurface(&depth);
+    targets.color.reset(color);
+    targets.depth.reset(depth);
+    return SUCCEEDED(color_result) && SUCCEEDED(depth_result) && color != nullptr && depth != nullptr
+        && SUCCEEDED(device->GetViewport(&targets.viewport));
+}
+
+bool matches_postprocess_targets(const postprocess_targets& targets) noexcept
+{
+    const auto& expected = g_postprocess_targets.viewport;
+    const auto& actual = targets.viewport;
+    return targets.color == g_postprocess_targets.color && targets.depth == g_postprocess_targets.depth
+        && actual.X == expected.X && actual.Y == expected.Y && actual.Width == expected.Width && actual.Height == expected.Height
+        && actual.MinZ == expected.MinZ && actual.MaxZ == expected.MaxZ;
+}
+
+void queue_postprocess(IDirect3DDevice9* device, const object_context& object, A3d_Channel* geometry) noexcept
+{
+    if(g_postprocess_count == g_postprocess_draws.size()) {
+        if(!std::exchange(g_warned_postprocess_limit, true)) {
+            log::write(-1, "warning", "tw.dx.object3d_ch:on_postprocess", "effect draw limit reached");
+        }
+        return;
+    }
+
+    auto& entry = g_postprocess_draws[g_postprocess_count];
+    const char* const group = tw::engine::channels::address_of(geometry, entry.geometry_index);
+    if(group == nullptr) {
+        return;
+    }
+    const std::string_view path(group);
+    if(path.size() >= entry.group.size() || !read_scene_transforms(device, entry.transforms)) {
+        return;
+    }
+
+    postprocess_targets targets;
+    if(!read_postprocess_targets(device, targets) || (g_postprocess_count != 0 && !matches_postprocess_targets(targets))) {
+        return;
+    }
+    if(g_postprocess_count == 0) {
+        g_postprocess_targets = std::move(targets);
+    }
+
+    std::ranges::copy(path, entry.group.begin());
+    entry.group[path.size()] = '\0';
+    entry.subscribers = object.subscribers;
+    ++g_postprocess_count;
+}
+
+void dispatch_postprocess() noexcept
+{
+    auto* const device = usable_device();
+    if(g_postprocess_count == 0 || !g_in_engine_pass || device == nullptr || g_context != nullptr) {
+        return;
+    }
+
+    postprocess_targets actual;
+    if(!read_postprocess_targets(device, actual) || !matches_postprocess_targets(actual)) {
+        if(!std::exchange(g_warned_postprocess_target, true)) {
+            log::write(-1, "warning", "tw.dx.object3d_ch:on_postprocess", "scene targets or viewport changed before the effect phase");
+        }
+        clear_postprocess();
+        return;
+    }
+    // Drop the extra COM references before Lua runs. The device keeps the targets bound.
+    actual = {};
+    g_postprocess_targets = {};
+
+    const auto epoch = g_device_epoch;
+    for(std::size_t i = 0; i < g_postprocess_count && epoch == g_device_epoch; ++i) {
+        auto& draw = g_postprocess_draws[i];
+        const auto subscribers = draw.subscribers;
+        frame_context context { device };
+        context.postprocess = &draw;
+        g_context = &context;
+        for(const auto& subscriber : *subscribers) {
+            if(epoch != g_device_epoch || g_postprocess_count == 0) {
+                break;
+            }
+            if(subscriber.kind == draw_callback::postprocess) {
+                tw::lua::sched::dispatch_dx_draw(subscriber.id, device);
+                close_callback(context);
+            }
+        }
+        g_context = nullptr;
+    }
+    clear_postprocess();
 }
 
 bool supports_material(IDirect3DDevice9* device, const d3d9::indexed_draw& draw) noexcept
@@ -526,6 +667,10 @@ HRESULT wrap_indexed_geometry(IDirect3DDevice9* device, const d3d9::indexed_draw
 
     const HRESULT result = settings->material != nullptr ? draw_material(device, draw, *settings->material) : draw.replay(device);
     // The pair's state has already been restored. The mask still uses the stock vertex inputs.
+    if(SUCCEEDED(result) && g_indexed_settings == settings && settings->postprocess_geometry != nullptr
+        && draw.primitive == D3DPT_TRIANGLELIST && draw.primitive_count != 0 && usable_device() == device) {
+        queue_postprocess(device, *g_object, settings->postprocess_geometry);
+    }
     if(SUCCEEDED(result) && g_indexed_settings == settings && settings->masks.count != 0) {
         const auto frame = tw::engine::frame::count();
         for(const auto& request : settings->masks.active()) {
@@ -546,14 +691,20 @@ void draw_geometry(
         collect_draw_settings(object, device, object.settings, nullptr);
     }
 
-    if(!object.has_geometry_subscribers || object.epoch != g_device_epoch) {
+    if((!object.has_geometry_subscribers && !object.has_postprocess_subscribers) || object.epoch != g_device_epoch) {
         draw_with_settings(channel, edx, original, device, object, nullptr);
         return;
     }
 
     draw_settings overrides;
-    collect_draw_settings(object, device, overrides, channel);
-    if((overrides.material != nullptr || overrides.masks.count != 0) && object.epoch == g_device_epoch) {
+    if(object.has_geometry_subscribers) {
+        collect_draw_settings(object, device, overrides, channel);
+    }
+    if(object.has_postprocess_subscribers && d3d_pass::allows_postprocess()) {
+        overrides.postprocess_geometry = channel;
+    }
+    if((overrides.material != nullptr || overrides.masks.count != 0 || overrides.postprocess_geometry != nullptr)
+        && object.epoch == g_device_epoch) {
         g_indexed_settings = &overrides;
         d3d9::set_indexed_draw_wrapper(&wrap_indexed_geometry);
         draw_with_settings(channel, edx, original, device, object, &overrides);
@@ -726,6 +877,7 @@ void detach_hud() noexcept
 
 void on_group_unloading(A3d_ChannelGroup* group, groups::generation generation) noexcept
 {
+    clear_postprocess();
     d3d_pass::forget_group(group);
     if(g_hud_group == group) {
         // The group teardown already removed the shim.
@@ -739,6 +891,7 @@ void on_group_unloading(A3d_ChannelGroup* group, groups::generation generation) 
         }
 
         g_geometry_subscriptions -= binding->geometry_subscribers;
+        g_postprocess_subscriptions -= binding->postprocess_subscribers;
         return true;
     });
     if(g_objects.empty()) {
@@ -764,7 +917,7 @@ void begin_frame() noexcept
     if(!g_listening) {
         detach_hud();
     }
-    if(g_geometry_subscriptions == 0) {
+    if(g_geometry_subscriptions == 0 && g_postprocess_subscriptions == 0) {
         d3d_pass::refresh(false);
     }
     if(!g_listening && g_objects.empty()) {
@@ -784,8 +937,8 @@ void begin_frame() noexcept
             attach_hud();
         }
     }
-    if(g_geometry_subscriptions != 0) {
-        d3d_pass::refresh(true);
+    if(g_geometry_subscriptions != 0 || g_postprocess_subscriptions != 0) {
+        d3d_pass::refresh(true, g_postprocess_subscriptions != 0 ? &dispatch_postprocess : nullptr);
     }
 
     g_device_changed = false;
@@ -796,6 +949,7 @@ void begin_frame() noexcept
 
 void end_frame() noexcept
 {
+    clear_postprocess();
     g_in_engine_pass = false;
 }
 
@@ -806,6 +960,8 @@ void on_device_ready() noexcept
     ++g_device_epoch;
     g_warned_draw_state = false;
     g_warned_material = false;
+    g_warned_postprocess_limit = false;
+    g_warned_postprocess_target = false;
     g_caps = {};
     if(g_device_ready) {
         g_device->GetDeviceCaps(&g_caps);
@@ -829,6 +985,7 @@ void after_reset() noexcept
 
 void before_reset() noexcept
 {
+    clear_postprocess();
     tw::lua::api::tw_dx_end();
     targets::restore_capture();
     if(auto* const scope = std::exchange(g_material_scope, nullptr)) {
@@ -891,6 +1048,7 @@ void shutdown() noexcept
     }
     g_objects.clear();
     g_geometry_subscriptions = 0;
+    g_postprocess_subscriptions = 0;
     object_data::request(nullptr);
 
     d3d9::detach_device_reset_listener(&before_reset, &after_reset);
@@ -919,13 +1077,14 @@ bool is_object(A3d_Channel* channel, int api_version) noexcept
         && tw::engine::vtable::slot_is_code(channel, sizeof(void*));
 }
 
-bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::uint64_t order, bool per_geometry) noexcept
+bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::uint64_t order, draw_callback kind) noexcept
 {
     const auto generation = groups::generation_of(group);
     auto at = find_object(channel);
     if(at != g_objects.end() && ((*at)->group != group || (*at)->generation != generation)) {
         shim::unsubscribe(channel, at->get());
         g_geometry_subscriptions -= (*at)->geometry_subscribers;
+        g_postprocess_subscriptions -= (*at)->postprocess_subscribers;
         g_objects.erase(at);
         if(g_objects.empty()) {
             object_data::request(nullptr);
@@ -941,10 +1100,14 @@ bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::
         object_data::request(&wrap_stream);
     }
     auto& subscribers = edit_subscribers(**at);
-    subscribers.insert(std::ranges::upper_bound(subscribers, order, {}, &draw_subscriber::order), { id, order, per_geometry });
-    if(per_geometry) {
+    subscribers.insert(std::ranges::upper_bound(subscribers, order, {}, &draw_subscriber::order), { id, order, kind });
+    if(kind == draw_callback::geometry) {
         ++(*at)->geometry_subscribers;
         ++g_geometry_subscriptions;
+    }
+    else if(kind == draw_callback::postprocess) {
+        ++(*at)->postprocess_subscribers;
+        ++g_postprocess_subscriptions;
     }
     return true;
 }
@@ -960,9 +1123,13 @@ void unsubscribe_draw(A3d_Channel* channel, int id) noexcept
     if(subscriber == subscribers.end()) {
         return;
     }
-    if(subscriber->per_geometry) {
+    if(subscriber->kind == draw_callback::geometry) {
         --(*at)->geometry_subscribers;
         --g_geometry_subscriptions;
+    }
+    else if(subscriber->kind == draw_callback::postprocess) {
+        --(*at)->postprocess_subscribers;
+        --g_postprocess_subscriptions;
     }
     subscribers.erase(subscriber);
     if(subscribers.empty()) {
@@ -991,6 +1158,7 @@ namespace
 bool valid_token(std::uint64_t token) noexcept
 {
     return g_context != nullptr && token != 0 && token == g_context->token && usable_device() == g_context->device
+        && (g_context->postprocess == nullptr || g_postprocess_count != 0)
         && tw::lua::sched::current_owner() == g_context->owner;
 }
 
@@ -1126,7 +1294,7 @@ std::uint64_t tw_dx_begin() noexcept
         return 0;
     }
 
-    if(g_context->object_settings == nullptr) {
+    if(g_context->object_settings == nullptr && g_context->postprocess == nullptr) {
         g_context->scope.emplace(g_context->device);
     }
     g_context->owner = owner;
@@ -1151,18 +1319,22 @@ void tw_dx_finish_draw(int keep) noexcept
 
 int tw_dx_render_pass(std::uint64_t token) noexcept
 {
-    if(!valid_token(token) || g_context->geometry == nullptr) {
+    if(!valid_token(token) || (g_context->geometry == nullptr && g_context->postprocess == nullptr)) {
         return -1;
     }
-    return static_cast<int>(d3d_pass::current());
+    return static_cast<int>(g_context->postprocess != nullptr ? d3d_pass::kind::unknown : d3d_pass::current());
 }
 
 const char* tw_dx_geometry(std::uint64_t token, int* index) noexcept
 {
-    if(!valid_token(token) || g_context->geometry == nullptr || index == nullptr) {
+    if(!valid_token(token) || index == nullptr) {
         return nullptr;
     }
-    return tw::engine::channels::address_of(g_context->geometry, *index);
+    if(const auto* const postprocess = g_context->postprocess) {
+        *index = postprocess->geometry_index;
+        return postprocess->group.data();
+    }
+    return g_context->geometry != nullptr ? tw::engine::channels::address_of(g_context->geometry, *index) : nullptr;
 }
 
 HRESULT tw_dx_texture_stage(std::uint64_t token, DWORD stage, DWORD* values) noexcept
@@ -1215,7 +1387,7 @@ HRESULT tw_dx_capture_mask(std::uint64_t token, int id, int scene_depth) noexcep
     if(!valid_token(token) || g_context->geometry == nullptr || !target_access(g_context->owner)) {
         return E_HANDLE;
     }
-    if(d3d_pass::current() != d3d_pass::kind::main) {
+    if(!d3d_pass::allows_mask_capture()) {
         return D3DERR_NOTAVAILABLE;
     }
     if(!targets::is_mask(g_context->owner, id)) {
@@ -1319,6 +1491,23 @@ HRESULT tw_dx_render_state(std::uint64_t token, DWORD state, DWORD value) noexce
     if(g_context->object_settings != nullptr) {
         return queue_render_state(state, value);
     }
+    if(g_context->postprocess != nullptr) {
+        switch(state) {
+        case D3DRS_ALPHABLENDENABLE:
+        case D3DRS_SRCBLEND:
+        case D3DRS_DESTBLEND:
+        case D3DRS_BLENDOP:
+            return queue_render_state(state, value);
+        case D3DRS_CULLMODE:
+            if(value < D3DCULL_NONE || value > D3DCULL_CCW) {
+                return E_INVALIDARG;
+            }
+            g_context->pending.set(k_render_slot, state, value);
+            return D3D_OK;
+        default:
+            return E_NOTIMPL;
+        }
+    }
     if(state > D3DRS_BLENDOPALPHA) {
         return E_INVALIDARG;
     }
@@ -1341,6 +1530,9 @@ HRESULT tw_dx_sampler_state(std::uint64_t token, DWORD sampler, DWORD state, DWO
     if(g_context->object_settings != nullptr) {
         return queue_sampler(sampler, state, value);
     }
+    if(g_context->postprocess != nullptr) {
+        return E_NOTIMPL;
+    }
     return frame_scope().sampler_state(sampler, static_cast<D3DSAMPLERSTATETYPE>(state), value);
 }
 
@@ -1356,6 +1548,9 @@ HRESULT tw_dx_shader(std::uint64_t token, int id) noexcept
 {
     if(!valid_token(token)) {
         return E_HANDLE;
+    }
+    if(g_context->postprocess != nullptr) {
+        return E_NOTIMPL;
     }
     shader::binding binding;
     const HRESULT result = shader::prepare(g_context->owner, id, g_context->device, binding);
@@ -1391,6 +1586,9 @@ HRESULT tw_dx_shader_constants(std::uint64_t token, int vertex, UINT first, cons
     if(!valid_token(token) || registry::find(g_context->owner)->api < k_direct3d_shader_api) {
         return E_HANDLE;
     }
+    if(g_context->postprocess != nullptr) {
+        return E_NOTIMPL;
+    }
 
     if(values == nullptr || count == 0 || !valid_shader_range(first, count, shader_register_limit(vertex != 0))) {
         return E_INVALIDARG;
@@ -1422,7 +1620,8 @@ HRESULT tw_dx_shader_pair(std::uint64_t token, int vertex_id, int pixel_id, int 
     UINT vertex_first, const float* vertex_values, UINT vertex_count,
     UINT pixel_first, const float* pixel_values, UINT pixel_count) noexcept
 {
-    if(!valid_token(token) || g_context->geometry == nullptr || registry::find(g_context->owner)->api < k_direct3d_material_api) {
+    if(!valid_token(token) || (g_context->geometry == nullptr && g_context->postprocess == nullptr)
+        || registry::find(g_context->owner)->api < k_direct3d_material_api) {
         return E_HANDLE;
     }
     if(D3DSHADER_VERSION_MAJOR(g_caps.VertexShaderVersion) < 3 || D3DSHADER_VERSION_MAJOR(g_caps.PixelShaderVersion) < 3) {
@@ -1496,5 +1695,47 @@ HRESULT tw_dx_draw_up(std::uint64_t token, DWORD primitive, UINT count, const vo
     }
 
     return draw_up(g_context->device, static_cast<D3DPRIMITIVETYPE>(primitive), count, vertices, sizeof(diffuse_vertex));
+}
+
+HRESULT tw_dx_draw_effect(std::uint64_t token, const void* vertices, UINT count) noexcept
+{
+    if(!valid_token(token) || g_context->postprocess == nullptr) {
+        return E_HANDLE;
+    }
+    const auto& settings = g_context->pending;
+    if(settings.material == nullptr || vertices == nullptr || count == 0 || count > k_max_effect_vertices || count % 3 != 0) {
+        return E_INVALIDARG;
+    }
+
+    auto* const device = g_context->device;
+    d3d9::state_scope scope(device);
+    scope.fvf(D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1);
+    scope.render_state(D3DRS_ZENABLE, D3DZB_TRUE);
+    scope.render_state(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    scope.render_state(D3DRS_ZWRITEENABLE, FALSE);
+    scope.render_state(D3DRS_STENCILENABLE, FALSE);
+    scope.render_state(D3DRS_ALPHATESTENABLE, FALSE);
+    scope.render_state(D3DRS_ALPHABLENDENABLE, TRUE);
+    scope.render_state(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    scope.render_state(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    scope.render_state(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    scope.render_state(D3DRS_CULLMODE, D3DCULL_NONE);
+    scope.render_state(D3DRS_FILLMODE, D3DFILL_SOLID);
+    scope.render_state(D3DRS_FOGENABLE, FALSE);
+    scope.render_state(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
+    if(!settings.apply_states(scope) || !settings.material->shaders.apply(scope)) {
+        return E_FAIL;
+    }
+    if(settings.material->transform_first >= 0) {
+        scope.vertex_constants(static_cast<UINT>(settings.material->transform_first), g_context->postprocess->transforms);
+    }
+    if(!scope.complete()) {
+        return E_FAIL;
+    }
+
+    g_material_scope = &scope;
+    const HRESULT result = draw_up(device, D3DPT_TRIANGLELIST, count / 3, vertices, sizeof(effect_vertex));
+    g_material_scope = nullptr;
+    return result;
 }
 } // namespace tw::lua::api

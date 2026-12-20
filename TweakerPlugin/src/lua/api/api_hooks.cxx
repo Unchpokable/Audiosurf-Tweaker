@@ -16,11 +16,11 @@
 
 namespace
 {
-enum class hook_kind { call, mute, draw, geometry };
+enum class hook_kind { call, mute, draw, geometry, postprocess };
 
 bool is_draw(hook_kind kind) noexcept
 {
-    return kind == hook_kind::draw || kind == hook_kind::geometry;
+    return kind == hook_kind::draw || kind == hook_kind::geometry || kind == hook_kind::postprocess;
 }
 
 const char* hook_name(hook_kind kind) noexcept
@@ -30,6 +30,8 @@ const char* hook_name(hook_kind kind) noexcept
         return "tw.dx.object3d_ch:on_draw";
     case hook_kind::geometry:
         return "tw.dx.object3d_ch:on_geometry";
+    case hook_kind::postprocess:
+        return "tw.dx.object3d_ch:on_postprocess";
     case hook_kind::mute:
         return "tw.mute";
     case hook_kind::call:
@@ -207,8 +209,11 @@ tw::lua::api::resolve_status attach_subscription(subscription* record) noexcept
             return tw::lua::api::resolve_wrong_kind;
         }
     }
+    using tw::lua::d3d::draw_callback;
+    const auto draw_kind = record->kind == hook_kind::postprocess ? draw_callback::postprocess
+        : record->kind == hook_kind::geometry ? draw_callback::geometry : draw_callback::object;
     const bool attached = is_draw(record->kind)
-        ? tw::lua::d3d::subscribe_draw(channel, group, record->id, order_key(*record), record->kind == hook_kind::geometry)
+        ? tw::lua::d3d::subscribe_draw(channel, group, record->id, order_key(*record), draw_kind)
         : tw::framework::channel_shim::subscribe(channel, group, &dispatch_channel_call, record, order_key(*record));
     if(!attached) {
         return tw::lua::api::resolve_unusable;
@@ -339,13 +344,13 @@ int tw_mute_at(int owner, const char* group_name, int index, int* out) noexcept
     return resolve_and_subscribe(group_name, nullptr, index, owner, 0, hook_kind::mute, out);
 }
 
-int tw_dx_on_draw(int owner, const char* group_name, const char* channel_name, int index, int per_geometry) noexcept
+int tw_dx_on_draw(int owner, const char* group_name, const char* channel_name, int index, int mode) noexcept
 {
-    const bool allowed = per_geometry != 0 ? tw_dx_geometry_access(owner) : tw_dx_object_access(owner);
-    if(!allowed || (channel_name == nullptr && index < 0)) {
+    const bool allowed = mode != 0 ? tw_dx_geometry_access(owner) : tw_dx_object_access(owner);
+    if(!allowed || mode < 0 || mode > 2 || (channel_name == nullptr && index < 0)) {
         return -1;
     }
-    const auto kind = per_geometry != 0 ? hook_kind::geometry : hook_kind::draw;
+    const auto kind = mode == 2 ? hook_kind::postprocess : mode == 1 ? hook_kind::geometry : hook_kind::draw;
     return resolve_and_subscribe(group_name, channel_name, index, owner, 0, kind, nullptr);
 }
 

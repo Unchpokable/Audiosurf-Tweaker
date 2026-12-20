@@ -1820,3 +1820,66 @@ CgrPy `query dec Render_IndustrialTunnel 1934 --depth 2` подтверждае�
 Поэтому контракт материала опирается на состояние устройства у фактического
 draw, а не на адрес кеша матрицы канала или на FVF предыдущей поверхности.
 [Сопоставление FVF с декларацией в Direct3D 9](https://learn.microsoft.com/en-us/windows/win32/direct3d9/mapping-fvf-codes-to-a-directx-9-declaration).
+
+### 11.10. Основной трафик и отражение блока
+
+CgrPy использовал кеш исследовательской копии `Audiosurf_Steam`.
+В Normal (`Render_IndustrialTunnel #1320`) и Minimalist (`#7357`)
+основной трафик вызывается через `#6434 RenderTraffic → #521` (Import
+`RenderCommon::Do_RenderTraffic`). Далее `RenderCommon #3 → #4 →
+#5194 → #4325 Do_RenderBlockCarrierTraffic`. В этой ветке видимый
+`#4339 BlockCarrierTruck_11` и отражённый
+`#5489 BlockCarrierTruckReflection_11` используют общие `#4342 Traffic Model`
+и `#4368 TransitionBlock_Objectdata`, когда выбран индексный меш.
+`query users Do_RenderTraffic` нашёл один Import `#521`.
+
+У `#5489` единственный прямой родитель `RenderCommon #152 If`, порт 1.
+Условие проверяет `XX_WindowState::RoadVisible?`. Сам `#152` вызывается
+из `#5495`, где проверяются расстояние, тип трафика и детализация.
+У `#4339` другие родители. Таким образом, вход в `#6434` подтверждает
+ветку трафика, а вложенный `#152` выделяет отражение, даже если цели
+у обоих вызовов окажутся общими. Проверенные GUID типов `#6434`
+и `#152` — `9E2350D9-A93D-4CC1-BCCE-930A60AF14A4` и
+`83783433-179C-4997-A4A5-C6F820CBFDB6` соответственно. Допуск новых
+захватов закрывается, если хук `#152` недоступен. Публичный
+`render_pass()` для трафика и отражения сохраняет `"unknown"`.
+
+В обоих пресетах дорожная ветка `#523 Do_RenderRoad →
+#144 Do_RenderRoadSurface → #158 Lvl7_ExtruderRoadSurface` идёт после
+`#6434` и содержит контрольный объект `#7477 ZZRoadSurfaceWhite`.
+Путь `XX_StartHere #24 → #45 → #3569 → #2 Do_GUI` помещает pre-HUD
+после мира. Это порядок ветвей CGR. Подтверждение фактического порядка
+на кадре и сопоставление активных цветовой цели, depth и viewport
+для этих объектов требуют игрового trace.
+
+```text
+query dec Render_IndustrialTunnel 1320 --depth 2
+query dec Render_IndustrialTunnel 7357 --depth 2
+query dec Render_IndustrialTunnel 6434 --depth 2
+query dec Render_IndustrialTunnel 523 --depth 3
+query dec Render_IndustrialTunnel 184 --depth 2
+query users Do_RenderTraffic
+query dec RenderCommon 4325 --depth 6
+query dec RenderCommon 152 --depth 2
+query parents RenderCommon 4339
+query parents RenderCommon 5489
+render chain RenderCommon 4339
+render chain RenderCommon 5489
+```
+
+**Игровая трасса 2026-12-20.** `scripts-2026-12-20_16-34-43.log`,
+диагностическая DLL SHA-256
+`F44E48541AB7F18588610F0BC6076A678F5682E812E586A18B31CF0B0AB074E9`.
+Лог содержит 32 выборки блока, 26 парных выборок у исходного индексного
+draw с запросом маски, 16 выборок отражения, 32 выборки дороги и 32
+выборки pre-HUD. Например, на кадрах 35712 и 35952 порядок
+`B4339 → DrawIndexedPrimitive → B5489 → #7477 → pre-HUD`.
+Индексная выборка снимается после исходного вызова и до replay маски.
+Выборки отражения и дороги сняты на входе в соответствующий объект.
+
+Все 138 выборок используют RT `0x1c6d9320` (`A8R8G8B8`) и depth
+`0x1c6d91e0` (`D24S8`), обе `2560×1369` без MSAA, с viewport
+`0,0 2560×1369`. Очередь маски на отражении отвергнута в кадре 35526.
+Порядок и идентичность поверхностей здесь подтверждены в одном
+оконном прогоне. Содержимое Z и графический пресет трасса не записывает.
+[Визуальные наблюдения](lua-directx-api-10-polish.md#результат-игрового-прогона-фазы-1).

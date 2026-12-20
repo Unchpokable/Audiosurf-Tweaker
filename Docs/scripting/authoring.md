@@ -342,6 +342,16 @@ the draw's `WORLD`, `VIEW`, and `PROJECTION` matrices to vertex registers
 If the world transform includes nonuniform scaling, use the inverse transpose
 of its linear part when transforming normals.
 
+For extra geometry attached to a traffic block, subscribe with
+[`object:on_postprocess`](api-reference.md#objecton_postprocessfn).
+Keep the base material in `on_geometry`. In the effect callback, select a
+pair with `transforms = 0` and submit triangles from
+`tw.dx.structs.effect_vertices` with `state:draw_effect`. Allocate and
+fill the reusable array outside the callback. Tweaker schedules the effect
+after the road, skips reflections and tests against the scene depth without
+writing to it. Your effect can extend outside the original silhouette
+while the stock draw keeps its original size and depth.
+
 Use API 10 to change [blend or depth state on an object](api-reference.md#objecton_drawfn).
 For a translucent material, return an explicit alpha from the pixel shader.
 Set `ALPHABLENDENABLE` to 1, use `BLEND_SRCALPHA` and `BLEND_INVSRCALPHA`

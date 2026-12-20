@@ -28,9 +28,10 @@ enum class callback : int {
     dx_frame = 9,
     dx_draw = 10,
     dx_geometry = 11,
+    dx_postprocess = 12,
 };
 
-inline constexpr int k_callback_count = 12;
+inline constexpr int k_callback_count = 13;
 
 // The owner number that means "the scripting layer itself, not a script": diagnostics it files, hooks it
 // takes. Every other negative number is not an owner at all.

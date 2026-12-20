@@ -82,6 +82,7 @@ const entry_point k_entry_points[] = {
     TW_LUA_ENTRY(tw_dx_shader_pair),
     TW_LUA_ENTRY(tw_dx_diffuse),
     TW_LUA_ENTRY(tw_dx_draw_up),
+    TW_LUA_ENTRY(tw_dx_draw_effect),
 
     // api_core
     TW_LUA_ENTRY(tw_script_enter),

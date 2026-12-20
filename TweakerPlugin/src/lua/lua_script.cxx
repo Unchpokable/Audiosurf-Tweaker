@@ -48,6 +48,8 @@ const char* callback_name(callback kind) noexcept
         return "tw.dx.object3d_ch:on_draw";
     case callback::dx_geometry:
         return "tw.dx.object3d_ch:on_geometry";
+    case callback::dx_postprocess:
+        return "tw.dx.object3d_ch:on_postprocess";
     }
 
     return "callback";

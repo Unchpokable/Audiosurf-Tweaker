@@ -242,7 +242,8 @@ void draw_row(tw::lua::script& script, std::size_t index, float width)
     }
     const bool has_note = !note.empty();
     const float on_draw_ms = script.health.average_ms[static_cast<std::size_t>(tw::lua::callback::dx_draw)]
-        + script.health.average_ms[static_cast<std::size_t>(tw::lua::callback::dx_geometry)];
+        + script.health.average_ms[static_cast<std::size_t>(tw::lua::callback::dx_geometry)]
+        + script.health.average_ms[static_cast<std::size_t>(tw::lua::callback::dx_postprocess)];
     const bool show_draw_timing = state == tw::lua::script_state::running && on_draw_ms >= k_min_draw_timing_ms;
 
     // The chip line is a pill's height, which is taller than a line of text by its padding.
@@ -431,7 +432,7 @@ void draw_row(tw::lua::script& script, std::size_t index, float width)
         const ImVec2 at { x, y };
         const float timing_w = draw_chip(draw, at, timing.c_str(), theme::text_secondary);
         if(tw::ui::kit::hovering(ImRect { at, ImVec2 { x + timing_w, y + chip_h } })) {
-            ImGui::SetTooltip("Time spent in on_draw callbacks, averaged per engine frame.");
+            ImGui::SetTooltip("Time spent in object draw and effect callbacks, averaged per engine frame.");
         }
         y += draw_timing_h;
     }

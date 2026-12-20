@@ -3,7 +3,7 @@ local C = S.C
 local ffi = require("ffi")
 local caller_owner = S.caller_owner
 
-local device_type, viewport_type, vertices_type, dword_type, matrix_type
+local device_type, viewport_type, vertices_type, effect_vertices_type, dword_type, matrix_type
 
 local function declare_types()
     if device_type ~= nil then return end
@@ -21,6 +21,11 @@ local function declare_types()
             float x, y, z, rhw;
             uint32_t color;
         } TW_D3D_DIFFUSE_VERTEX;
+        typedef struct {
+            float x, y, z;
+            float nx, ny, nz;
+            float u, v;
+        } TW_D3D_EFFECT_VERTEX;
         typedef struct {
             void* reserved_before_get_transform[45];
             int32_t (__stdcall *GetTransform)(IDirect3DDevice9*, uint32_t, D3DMATRIX*);
@@ -42,6 +47,7 @@ local function declare_types()
     device_type = ffi.typeof("IDirect3DDevice9*")
     viewport_type = ffi.typeof("D3DVIEWPORT9[1]")
     vertices_type = ffi.typeof("TW_D3D_DIFFUSE_VERTEX[?]")
+    effect_vertices_type = ffi.typeof("TW_D3D_EFFECT_VERTEX[?]")
     dword_type = ffi.typeof("uint32_t[1]")
     matrix_type = ffi.typeof("D3DMATRIX[1]")
 end
@@ -66,7 +72,8 @@ local constants = {
     BLENDOP_ADD = 1, BLENDOP_SUBTRACT = 2, BLENDOP_REVSUBTRACT = 3, BLENDOP_MIN = 4, BLENDOP_MAX = 5,
     TOP_DISABLE = 1, TOP_MODULATE = 4, TOP_MODULATE2X = 5, TOP_SUBTRACT = 10,
     TA_DIFFUSE = 0, TA_TEXTURE = 2,
-    CULL_NONE = 1, FILL_WIREFRAME = 2, FILL_SOLID = 3, COLORWRITE_RGBA = 15,
+    CULL_NONE = 1, CULL_CW = 2, CULL_CCW = 3,
+    FILL_WIREFRAME = 2, FILL_SOLID = 3, COLORWRITE_RGBA = 15,
     MAGFILTER = 5, MINFILTER = 6, MIPFILTER = 7, MAXANISOTROPY = 10,
     ADDRESSU = 1, ADDRESSV = 2, ADDRESS_CLAMP = 3,
     FILTER_NONE = 0, FILTER_POINT = 1, FILTER_LINEAR = 2, FILTER_ANISOTROPIC = 3,
@@ -79,6 +86,7 @@ local methods = {}
 local tokens = setmetatable({}, { __mode = "k" })
 local state_metatable = { __index = methods, __metatable = false }
 local U32 = 4294967295
+local max_effect_vertices = 3072
 -- Matches d3d_pass::kind. -1 denotes a callback without geometry context.
 local render_passes = { [0] = "unknown", "main", "radial", "reflection", "bloom" }
 
@@ -359,6 +367,17 @@ function methods:draw_primitive_up(primitive, count, vertices)
     return C.tw_dx_draw_up(tokens[self] or 0, primitive, count, vertices)
 end
 
+function methods:draw_effect(vertices)
+    if not ffi.istype(effect_vertices_type, vertices) then
+        error("draw_effect expects an array from tw.dx.structs.effect_vertices", 2)
+    end
+    local count = ffi.sizeof(vertices) / ffi.sizeof("TW_D3D_EFFECT_VERTEX")
+    if count == 0 or count > max_effect_vertices or count % 3 ~= 0 then
+        error("draw_effect expects a non-empty triangle list of at most 3072 vertices", 2)
+    end
+    return C.tw_dx_draw_effect(tokens[self] or 0, vertices, count)
+end
+
 local function on_frame(fn)
     local owner = caller_owner()
     if C.tw_dx_access(owner) == 0 then
@@ -377,7 +396,7 @@ function object_methods:on_draw(fn)
     if not object or object.owner ~= owner or C.tw_dx_object_access(owner) == 0 then
         error("on_draw requires this script's approved Direct3D object handle", 2)
     end
-    S.enlist_dx_draw(owner, object.group, object.name, object.index, false, fn)
+    S.enlist_dx_draw(owner, object.group, object.name, object.index, 0, fn)
 end
 
 function object_methods:on_geometry(fn)
@@ -386,7 +405,16 @@ function object_methods:on_geometry(fn)
     if not object or object.owner ~= owner or C.tw_dx_geometry_access(owner) == 0 then
         error("on_geometry requires this script's approved Direct3D object handle and API 10", 2)
     end
-    S.enlist_dx_draw(owner, object.group, object.name, object.index, true, fn)
+    S.enlist_dx_draw(owner, object.group, object.name, object.index, 1, fn)
+end
+
+function object_methods:on_postprocess(fn)
+    local owner = caller_owner()
+    local object = objects[self]
+    if not object or object.owner ~= owner or C.tw_dx_geometry_access(owner) == 0 then
+        error("on_postprocess requires this script's approved Direct3D object handle and API 10", 2)
+    end
+    S.enlist_dx_draw(owner, object.group, object.name, object.index, 2, fn)
 end
 
 local function object3d_ch(group, name_or_index)
@@ -428,6 +456,10 @@ local function vertices(count)
     return vertices_type(uint(count, "vertex count", U32))
 end
 
+local function effect_vertices(count)
+    return effect_vertices_type(uint(count, "vertex count", max_effect_vertices))
+end
+
 -- Each script gets its own facade. The original tw stays available to the
 -- shared prelude and to ordinary scripts.
 function S.make_dx_tw()
@@ -441,7 +473,7 @@ function S.make_dx_tw()
             compile_shader = compile_shader,
             compile_shader_file = compile_shader_file,
             create_render_target = create_render_target,
-            structs = { viewport = viewport, vertices = vertices, dword = dword, matrix = matrix },
+            structs = { viewport = viewport, vertices = vertices, effect_vertices = effect_vertices, dword = dword, matrix = matrix },
             constants = values,
         },
     }, { __index = S.tw, __metatable = false })
@@ -457,7 +489,11 @@ function S.call_dx(fn, device)
 
     local state = setmetatable({}, state_metatable)
     tokens[state] = token
-    fn(device, state)
+    if device == nil then
+        fn(state)
+    else
+        fn(device, state)
+    end
 end
 
 S.handle_types.StateStack = methods
@@ -476,6 +512,7 @@ S.api_param_types = {
     ["tw.dx.create_render_target"] = { options = "{ width: integer?, height: integer?, scale: integer?, format: 'rgba8'|'rgbx8'|nil }" },
     ["Object3DChannel:on_draw"] = { fn = "fun(device: any, state: tw.StateStack)" },
     ["Object3DChannel:on_geometry"] = { fn = "fun(device: any, state: tw.StateStack)" },
+    ["Object3DChannel:on_postprocess"] = { fn = "fun(state: tw.StateStack)" },
     ["StateStack:texture_stage"] = { stage = "integer" },
     ["StateStack:shader"] = { job = "tw.ShaderJob" },
     ["StateStack:shader_constants"] = { stage = "'vertex'|'pixel'", first = "integer", values = "number[]" },
