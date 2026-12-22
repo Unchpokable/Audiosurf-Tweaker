@@ -549,6 +549,16 @@ function StateStack:bind_texture(sampler, target) end
 ---@param depth 'scene'|'none'|nil
 function StateStack:capture_mask(target, depth) end
 
+---API 10, inside `object:on_geometry`, with an `on_postprocess` callback registered by the same script
+---on that object. Request `"overlay"` (the default) to retain the source mesh for additional draws.
+---Request `"replace"` to move the entire draw to the late phase. Both modes reuse the source vertex
+---and index buffers. The supported source is the indexed main traffic mesh `RenderCommon #4339 /
+---#4368` with an `XYZ | NORMAL | TEX1` stream and 16-bit indices.
+---
+---`state:capture_mesh(mode)` → HRESULT
+---@param mode 'overlay'|'replace'|nil
+function StateStack:capture_mesh(mode) end
+
 ---API 10, inside `with_target`. Clears just the color of the script's current target to a packed
 ---`0xAARRGGBB` value. The game's target and depth are never cleared by this method.
 ---
@@ -561,6 +571,15 @@ function StateStack:clear_target(color) end
 ---
 ---`state:diffuse()`
 function StateStack:diffuse() end
+
+---API 10, inside `object:on_postprocess`. Select a shader pair first. Replays the captured indexed
+---mesh, with the depth, blend and state restoration rules of `state:draw_effect`. Use `shader_pair`'s
+---`transforms` option to bind the original world, view and projection matrices. Returns
+---`D3DERR_NOTAVAILABLE` if this script did not obtain a mesh for this draw. The host releases the mesh
+---and attached data when the queue is consumed or invalidated, including on device Reset.
+---
+---`state:draw_captured()` → HRESULT
+function StateStack:draw_captured() end
 
 ---API 10, inside `object:on_postprocess`. Draws the whole `tw.dx.structs.effect_vertices` array as a
 ---non-empty triangle list. Select a shader pair first. The call submits immediately with depth testing
@@ -611,6 +630,19 @@ function StateStack:mask_info(target) end
 ---`state:max_anisotropy()`
 function StateStack:max_anisotropy() end
 
+---API 10, inside `object:on_postprocess`. Returns `true` when the game draw was deferred for this
+---script. In a replacement-only material, branch on this result before calling `state:draw_captured()`
+---so that a stock fallback does not get a second surface drawn over it.
+---
+---`state:mesh_deferred()` → boolean
+function StateStack:mesh_deferred() end
+
+---API 10, inside `object:on_postprocess`. Gets the value the current script attached to this source
+---draw. Returns `nil` when no value is available.
+---
+---`state:postprocess_data()` → value or nil
+function StateStack:postprocess_data() end
+
 ---API 10, inside `object:on_geometry`. Returns `"main"`, `"radial"`, `"reflection"`, or `"bloom"` for
 ---known game passes. Returns `"unknown"` when the call falls outside a recognized pass. Use it to
 ---select a pass even when several passes draw the same geometry into the same render target. Returns
@@ -637,6 +669,17 @@ function StateStack:render_state(state, value) end
 ---
 ---`state:sampler_state(sampler, state, value)`
 function StateStack:sampler_state(sampler, state, value) end
+
+---API 10, inside `object:on_geometry`. Stores a Lua value for that script's `on_postprocess` callbacks
+---on the same object. Read transient graph values here and attach the values you need later. Each
+---accepted source draw receives the value, including when one geometry callback submits multiple
+---draws. The value is retained by reference until the queue is processed or cleared. Changes to a
+---table are visible when the late callback reads it. Pass `nil` to clear the value. Supports data
+---without a mesh capture request.
+---
+---`state:set_postprocess_data(value)` → HRESULT
+---@param value any
+function StateStack:set_postprocess_data(value) end
 
 ---API 9. Binds the job's pixel or vertex shader for the current callback or object draw. The first
 ---call for each device creates the actual D3D9 shader on the render thread. A negative HRESULT means

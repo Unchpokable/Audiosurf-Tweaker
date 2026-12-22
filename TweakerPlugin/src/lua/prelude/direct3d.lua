@@ -2,6 +2,7 @@ local S = ...
 local C = S.C
 local ffi = require("ffi")
 local caller_owner = S.caller_owner
+local set_postprocess_data, postprocess_data = S.dx_set_postprocess_data, S.dx_postprocess_data
 
 local device_type, viewport_type, vertices_type, effect_vertices_type, dword_type, matrix_type
 
@@ -378,6 +379,31 @@ function methods:draw_effect(vertices)
     return C.tw_dx_draw_effect(tokens[self] or 0, vertices, count)
 end
 
+function methods:set_postprocess_data(value)
+    if C.tw_dx_render_pass(tokens[self] or 0) < 0 then return -2147024890 end -- E_HANDLE
+    return set_postprocess_data(value)
+end
+
+function methods:postprocess_data()
+    if C.tw_dx_render_pass(tokens[self] or 0) < 0 then return nil end
+    return postprocess_data()
+end
+
+function methods:capture_mesh(mode)
+    if mode ~= nil and mode ~= "overlay" and mode ~= "replace" then
+        error("capture_mesh expects 'overlay' or 'replace'", 2)
+    end
+    return C.tw_dx_capture_mesh(tokens[self] or 0, mode == "replace" and 1 or 0)
+end
+
+function methods:mesh_deferred()
+    return C.tw_dx_mesh_deferred(tokens[self] or 0) ~= 0
+end
+
+function methods:draw_captured()
+    return C.tw_dx_draw_captured(tokens[self] or 0)
+end
+
 local function on_frame(fn)
     local owner = caller_owner()
     if C.tw_dx_access(owner) == 0 then
@@ -523,4 +549,6 @@ S.api_param_types = {
     ["StateStack:mask_info"] = { target = "tw.RenderTarget" },
     ["StateStack:clear_target"] = { color = "integer" },
     ["StateStack:bind_texture"] = { sampler = "integer", target = "tw.RenderTarget|nil" },
+    ["StateStack:set_postprocess_data"] = { value = "any" },
+    ["StateStack:capture_mesh"] = { mode = "'overlay'|'replace'|nil" },
 }

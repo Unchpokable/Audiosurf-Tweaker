@@ -804,8 +804,9 @@ queue an effect. Set the base material in `on_draw` or `on_geometry`.
 
 Inside this callback, `state:geometry()` identifies the original mesh.
 Use `state:shader_pair` with `transforms` to bind the captured matrices,
-then `state:draw_effect` to draw your own geometry. The game's vertex and
-index buffers are scoped to the source draw.
+then `state:draw_effect` to draw your own geometry. A matching request
+from `on_geometry` also lets you redraw a supported game mesh or read
+the Lua value recorded for this draw.
 
 ### `state:render_pass()` → string or nil
 
@@ -1097,6 +1098,58 @@ and read-only depth, then restores the device state. It defaults to
 straight alpha blending, no culling and RGB writes. Use `state:render_state`
 to change the blend factors, blend operation, blend enable or culling for
 the effect. Other state changes are refused in this callback.
+
+### `state:set_postprocess_data(value)` → HRESULT
+
+API 10, inside `object:on_geometry`. Stores a Lua value for that script's
+`on_postprocess` callbacks on the same object. Read transient graph values
+here and attach the values you need later. Each accepted source draw
+receives the value, including when one geometry callback submits multiple
+draws. The value is retained by reference until the queue is processed or
+cleared. Changes to a table are visible when the late callback reads it.
+Pass `nil` to clear the value. Supports data without a mesh capture request.
+
+### `state:postprocess_data()` → value or nil
+
+API 10, inside `object:on_postprocess`. Gets the value the current script
+attached to this source draw. Returns `nil` when no value is available.
+
+### `state:capture_mesh(mode)` → HRESULT
+
+API 10, inside `object:on_geometry`, with an `on_postprocess` callback
+registered by the same script on that object. Request `"overlay"` (the
+default) to retain the source mesh for additional draws. Request
+`"replace"` to move the entire draw to the late phase. Both modes reuse
+the source vertex and index buffers. The supported source is the indexed
+main traffic mesh `RenderCommon #4339 / #4368` with an `XYZ | NORMAL | TEX1`
+stream and 16-bit indices.
+
+`S_OK` accepts the request for the upcoming draw. The host checks the
+actual buffers, compatible scene targets and queue space at submission.
+`"replace"` keeps the stock draw when the capture fails, the preceding
+frame missed the late phase, or a script requested draw state or a mask
+on the original draw. If multiple scripts request replacement, the
+first eligible script in run order owns it. If the late phase is lost
+after a replacement has already been accepted, the object may be absent
+for that frame. The host logs the missed draw and resumes stock rendering
+until the route reaches a valid late phase again.
+
+### `state:mesh_deferred()` → boolean
+
+API 10, inside `object:on_postprocess`. Returns `true` when the game draw
+was deferred for this script. In a replacement-only material, branch on
+this result before calling `state:draw_captured()` so that a stock fallback
+does not get a second surface drawn over it.
+
+### `state:draw_captured()` → HRESULT
+
+API 10, inside `object:on_postprocess`. Select a shader pair first. Replays
+the captured indexed mesh, with the depth, blend and state restoration
+rules of `state:draw_effect`. Use `shader_pair`'s `transforms` option to
+bind the original world, view and projection matrices. Returns
+`D3DERR_NOTAVAILABLE` if this script did not obtain a mesh for this draw.
+The host releases the mesh and attached data when the queue is consumed
+or invalidated, including on device Reset.
 
 ### `state:draw_primitive_up(primitive, count, vertices)`
 

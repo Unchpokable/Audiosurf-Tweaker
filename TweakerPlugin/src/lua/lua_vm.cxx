@@ -83,6 +83,9 @@ const entry_point k_entry_points[] = {
     TW_LUA_ENTRY(tw_dx_diffuse),
     TW_LUA_ENTRY(tw_dx_draw_up),
     TW_LUA_ENTRY(tw_dx_draw_effect),
+    TW_LUA_ENTRY(tw_dx_capture_mesh),
+    TW_LUA_ENTRY(tw_dx_mesh_deferred),
+    TW_LUA_ENTRY(tw_dx_draw_captured),
 
     // api_core
     TW_LUA_ENTRY(tw_script_enter),
@@ -213,6 +216,12 @@ bool run_prelude(lua_State* lua) noexcept
         lua_setfield(lua, -2, entry.name);
     }
     lua_setfield(lua, shared, "ptrs");
+
+    // These accept or return a Lua value on the stack, which cannot cross the numeric FFI ABI.
+    lua_pushcfunction(lua, tw::lua::api::dx_set_postprocess_data);
+    lua_setfield(lua, shared, "dx_set_postprocess_data");
+    lua_pushcfunction(lua, tw::lua::api::dx_postprocess_data);
+    lua_setfield(lua, shared, "dx_postprocess_data");
 
     for(const tw::lua::prelude::section& section : tw::lua::prelude::sections()) {
         if(luaL_loadbuffer(lua, section.source.data(), section.source.size(), section.chunk_name) != 0) {

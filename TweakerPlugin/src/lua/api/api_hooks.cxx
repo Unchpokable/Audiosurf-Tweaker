@@ -213,7 +213,7 @@ tw::lua::api::resolve_status attach_subscription(subscription* record) noexcept
     const auto draw_kind = record->kind == hook_kind::postprocess ? draw_callback::postprocess
         : record->kind == hook_kind::geometry ? draw_callback::geometry : draw_callback::object;
     const bool attached = is_draw(record->kind)
-        ? tw::lua::d3d::subscribe_draw(channel, group, record->id, order_key(*record), draw_kind)
+        ? tw::lua::d3d::subscribe_draw(channel, group, record->id, order_key(*record), draw_kind, record->owner)
         : tw::framework::channel_shim::subscribe(channel, group, &dispatch_channel_call, record, order_key(*record));
     if(!attached) {
         return tw::lua::api::resolve_unusable;

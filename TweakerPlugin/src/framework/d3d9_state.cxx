@@ -90,7 +90,9 @@ void state_scope::apply_object(kind entry_kind, DWORD index, IUnknown* object) n
         m_device->SetVertexDeclaration(reinterpret_cast<IDirect3DVertexDeclaration9*>(object));
         break;
     case kind::indices:
-        m_device->SetIndices(reinterpret_cast<IDirect3DIndexBuffer9*>(object));
+        if(FAILED(m_device->SetIndices(reinterpret_cast<IDirect3DIndexBuffer9*>(object)))) {
+            m_complete = false;
+        }
         break;
     case kind::render_target:
         // D3D9 refuses to unbind render target zero, so a null there is never put back - and never
@@ -392,7 +394,9 @@ void state_scope::stream_source(UINT stream, IDirect3DVertexBuffer9* buffer, UIN
     pushed->blob = blob;
     pushed->object = current;
 
-    m_device->SetStreamSource(stream, buffer, offset, stride);
+    if(FAILED(m_device->SetStreamSource(stream, buffer, offset, stride))) {
+        m_complete = false;
+    }
 }
 
 void state_scope::indices(IDirect3DIndexBuffer9* buffer) noexcept

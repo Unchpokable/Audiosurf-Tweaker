@@ -361,6 +361,53 @@ to 0 if the transparent object should leave the depth buffer untouched.
 The game's draw order still determines which colors are already in the
 frame buffer when the object blends.
 
+Traffic blocks are drawn before the road. To make the road visible through
+the supported indexed block mesh, request `state:capture_mesh("replace")`
+in `on_geometry`. Read the current block's color there and attach it with
+`state:set_postprocess_data`. In `on_postprocess`, check `state:mesh_deferred()`
+before applying the shader pair, read `state:postprocess_data()` and call
+`state:draw_captured()`. The late draw blends against the road's color and
+depth. When the original draw stays in the scene, skip the replacement.
+See [capture_mesh](api-reference.md#statecapture_meshmode) for the supported
+route and fallback behavior.
+
+For `RenderCommon #4339 / #4368`, the game exposes the current block's RGB
+through `StartGroup #1536`. The following example accepts two ready Shader
+Model 3.0 jobs. The vertex shader takes the game matrices in `c0`–`c11`
+and the pixel shader returns the RGBA value in `c0`.
+
+```lua
+local function install_translucent_traffic(vertex, pixel, opacity)
+    local object = tw.dx.object3d_ch("RenderCommon", 4339)
+    local color = tw.vector_ch("StartGroup", 1536)
+    local constants = tw.dx.constants
+
+    object:on_geometry(function(_, state)
+        local _, index = state:geometry()
+        if index ~= 4368 then return end
+
+        local r, g, b = color:get()
+        if r == nil then return end
+
+        if state:set_postprocess_data({ r, g, b, opacity }) == 0 then
+            state:capture_mesh("replace")
+        end
+    end)
+
+    object:on_postprocess(function(state)
+        if not state:mesh_deferred() then return end
+
+        local rgba = assert(state:postprocess_data())
+        assert(state:shader_pair(vertex, pixel, {
+            transforms = 0,
+            pixel = { first = 0, values = rgba },
+        }) == 0)
+        assert(state:render_state(constants.CULLMODE, constants.CULL_CCW) == 0)
+        assert(state:draw_captured() == 0)
+    end)
+end
+```
+
 Use API 10's [`object:on_geometry`](api-reference.md#objecton_geometryfn)
 when the object uses different materials for separate parts. Filter by
 `state:render_pass()` to affect only the main world pass, only the

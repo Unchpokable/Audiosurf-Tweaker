@@ -44,6 +44,8 @@ constexpr D3DTRANSFORMSTATETYPE k_scene_transforms[] { D3DTS_WORLD, D3DTS_VIEW, 
 constexpr UINT k_scene_transform_registers = static_cast<UINT>(std::size(k_scene_transforms) * 4);
 constexpr UINT k_max_effect_vertices = 3072;
 constexpr std::size_t k_max_postprocess_draws = 256;
+constexpr std::size_t k_no_postprocess_draw = k_max_postprocess_draws;
+constexpr DWORD k_effect_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1;
 
 struct render_state_rule {
     DWORD state;
@@ -182,6 +184,36 @@ struct mask_requests {
     }
 };
 
+enum class mesh_capture { none, overlay, replace };
+
+struct registry_ref {
+    int value;
+
+    explicit registry_ref(int ref) noexcept : value(ref) {}
+    registry_ref(registry_ref&& other) noexcept : value(std::exchange(other.value, LUA_NOREF)) {}
+    registry_ref& operator=(registry_ref&& other) noexcept
+    {
+        std::swap(value, other.value);
+        return *this;
+    }
+    ~registry_ref()
+    {
+        if(value >= 0) {
+            if(auto* const lua = tw::lua::vm::state(); lua != nullptr) {
+                luaL_unref(lua, LUA_REGISTRYINDEX, value);
+            }
+        }
+    }
+};
+
+struct postprocess_request {
+    int owner = -1;
+    mesh_capture capture = mesh_capture::none;
+    std::optional<registry_ref> data;
+};
+
+using postprocess_requests = std::vector<postprocess_request>;
+
 struct draw_settings {
     // One entry for each supported render state or sampler/state pair.
     std::array<draw_setting, k_pixel_samplers * k_object_sampler_state_count + std::size(k_object_render_states)> entries;
@@ -189,7 +221,9 @@ struct draw_settings {
     std::unique_ptr<shader_settings> shaders;
     std::unique_ptr<geometry_material> material;
     mask_requests masks;
+    std::shared_ptr<postprocess_requests> postprocess;
     A3d_Channel* postprocess_geometry = nullptr;
+    d3d_pass::route_id postprocess_route = d3d_pass::k_no_route;
 
     shader_settings& shader_state() noexcept
     {
@@ -274,6 +308,7 @@ struct draw_subscriber {
     int id;
     std::uint64_t order;
     draw_callback kind = draw_callback::object;
+    int owner = -1;
 };
 
 struct object_binding {
@@ -292,23 +327,44 @@ struct object_context {
     bool collected = false;
     bool has_geometry_subscribers = false;
     bool has_postprocess_subscribers = false;
+    A3d_Channel* channel = nullptr;
 };
 
-struct release_surface {
-    void operator()(IDirect3DSurface9* surface) const noexcept { surface->Release(); }
+struct release_resource {
+    void operator()(IUnknown* resource) const noexcept { resource->Release(); }
 };
 
 struct postprocess_targets {
-    std::unique_ptr<IDirect3DSurface9, release_surface> color;
-    std::unique_ptr<IDirect3DSurface9, release_surface> depth;
+    std::unique_ptr<IDirect3DSurface9, release_resource> color;
+    std::unique_ptr<IDirect3DSurface9, release_resource> depth;
     D3DVIEWPORT9 viewport {};
+};
+
+struct captured_mesh {
+    std::unique_ptr<IDirect3DVertexBuffer9, release_resource> vertices;
+    std::unique_ptr<IDirect3DIndexBuffer9, release_resource> indices;
+    d3d9::indexed_draw draw {};
+    UINT offset = 0;
+    UINT stride = 0;
 };
 
 struct postprocess_draw {
     std::shared_ptr<const std::vector<draw_subscriber>> subscribers;
+    std::shared_ptr<postprocess_requests> requests;
+    captured_mesh mesh;
     std::array<float, k_scene_transform_registers * 4> transforms;
     std::array<char, MAX_PATH> group;
     int geometry_index;
+    int replaced_by = -1;
+    bool replacement_drawn = false;
+    std::size_t next = k_no_postprocess_draw;
+};
+
+struct postprocess_queue {
+    postprocess_targets targets;
+    std::optional<std::uint32_t> last_destination;
+    std::size_t first = k_no_postprocess_draw;
+    std::size_t last = k_no_postprocess_draw;
 };
 
 struct frame_context {
@@ -319,8 +375,9 @@ struct frame_context {
     bool diffuse = false;
     draw_settings* object_settings = nullptr;
     A3d_Channel* geometry = nullptr;
-    const postprocess_draw* postprocess = nullptr;
+    postprocess_draw* postprocess = nullptr;
     draw_settings pending;
+    postprocess_request pending_postprocess;
     shader::binding bound_shaders;
     std::array<int, k_pixel_samplers> sampled_targets {};
 };
@@ -376,11 +433,13 @@ bool g_warned_material = false;
 std::vector<std::unique_ptr<object_binding>> g_objects;
 std::size_t g_geometry_subscriptions = 0;
 std::size_t g_postprocess_subscriptions = 0;
+// Route queues link into one bounded pool. Individual worlds release their queues within the frame.
 std::array<postprocess_draw, k_max_postprocess_draws> g_postprocess_draws;
 std::size_t g_postprocess_count = 0;
-postprocess_targets g_postprocess_targets;
+std::vector<postprocess_queue> g_postprocess_queues;
 bool g_warned_postprocess_limit = false;
 bool g_warned_postprocess_target = false;
+bool g_warned_undrawn_replacement = false;
 
 thread_local bool g_in_engine_pass = false;
 thread_local frame_context* g_context = nullptr;
@@ -416,6 +475,7 @@ void close_callback(frame_context& context) noexcept
     context.pending.shaders.reset();
     context.pending.material.reset();
     context.pending.masks.count = 0;
+    context.pending_postprocess = {};
 }
 
 IDirect3DDevice9* usable_device() noexcept
@@ -444,6 +504,7 @@ void wrap_object(A3d_Channel* channel, void* edx, void* user, shim::original_cal
     object_context context { binding->subscribers, g_device_epoch };
     context.has_geometry_subscribers = binding->geometry_subscribers != 0;
     context.has_postprocess_subscribers = binding->postprocess_subscribers != 0;
+    context.channel = channel;
     auto* const previous = std::exchange(g_object, &context);
     original(channel, edx);
     g_object = previous;
@@ -507,13 +568,44 @@ bool read_scene_transforms(IDirect3DDevice9* device, std::span<float, k_scene_tr
     return std::ranges::all_of(values, [](float value) { return std::isfinite(value); });
 }
 
+void clear_postprocess_queue(postprocess_queue& queue) noexcept
+{
+    for(auto index = queue.first; index != k_no_postprocess_draw; index = g_postprocess_draws[index].next) {
+        auto& draw = g_postprocess_draws[index];
+        if(draw.replaced_by >= 0 && !draw.replacement_drawn) {
+            queue.last_destination.reset();
+            if(!std::exchange(g_warned_undrawn_replacement, true)) {
+                log::write(draw.replaced_by, "warning", "tw.dx.StateStack:capture_mesh", "accepted replacement had no successful late draw");
+            }
+        }
+
+        draw.subscribers.reset();
+        draw.requests.reset();
+        draw.mesh = {};
+    }
+
+    queue.targets = {};
+    queue.first = queue.last = k_no_postprocess_draw;
+}
+
+void clear_postprocess_queues() noexcept
+{
+    for(auto& queue : g_postprocess_queues) {
+        clear_postprocess_queue(queue);
+    }
+}
+
 void clear_postprocess() noexcept
 {
-    for(auto& draw : std::span(g_postprocess_draws).first(g_postprocess_count)) {
-        draw.subscribers.reset();
-    }
+    clear_postprocess_queues();
     g_postprocess_count = 0;
-    g_postprocess_targets = {};
+}
+
+void finish_postprocess_world() noexcept
+{
+    if(g_in_engine_pass) {
+        clear_postprocess_queues();
+    }
 }
 
 bool read_postprocess_targets(IDirect3DDevice9* device, postprocess_targets& targets) noexcept
@@ -528,76 +620,148 @@ bool read_postprocess_targets(IDirect3DDevice9* device, postprocess_targets& tar
         && SUCCEEDED(device->GetViewport(&targets.viewport));
 }
 
-bool matches_postprocess_targets(const postprocess_targets& targets) noexcept
+bool matches_postprocess_targets(const postprocess_targets& expected, const postprocess_targets& actual) noexcept
 {
-    const auto& expected = g_postprocess_targets.viewport;
-    const auto& actual = targets.viewport;
-    return targets.color == g_postprocess_targets.color && targets.depth == g_postprocess_targets.depth
-        && actual.X == expected.X && actual.Y == expected.Y && actual.Width == expected.Width && actual.Height == expected.Height
-        && actual.MinZ == expected.MinZ && actual.MaxZ == expected.MaxZ;
+    const auto& viewport = expected.viewport;
+    const auto& candidate = actual.viewport;
+    return actual.color == expected.color && actual.depth == expected.depth
+        && candidate.X == viewport.X && candidate.Y == viewport.Y && candidate.Width == viewport.Width
+        && candidate.Height == viewport.Height && candidate.MinZ == viewport.MinZ && candidate.MaxZ == viewport.MaxZ;
 }
 
-void queue_postprocess(IDirect3DDevice9* device, const object_context& object, A3d_Channel* geometry) noexcept
+captured_mesh capture_mesh(IDirect3DDevice9* device, const d3d9::indexed_draw& draw) noexcept
+{
+    DWORD fvf = 0;
+    if(draw.base_vertex != 0 || draw.vertex_count == 0 || FAILED(device->GetFVF(&fvf)) || fvf != k_effect_fvf) {
+        return {};
+    }
+
+    captured_mesh mesh;
+    IDirect3DVertexBuffer9* stream = nullptr;
+    IDirect3DIndexBuffer9* indices = nullptr;
+    const HRESULT stream_result = device->GetStreamSource(0, &stream, &mesh.offset, &mesh.stride);
+    mesh.vertices.reset(stream);
+    const HRESULT indices_result = device->GetIndices(&indices);
+    mesh.indices.reset(indices);
+    if(FAILED(stream_result) || FAILED(indices_result) || !mesh.vertices || !mesh.indices || mesh.stride != sizeof(effect_vertex)) {
+        return {};
+    }
+
+    D3DVERTEXBUFFER_DESC vertex_desc {};
+    D3DINDEXBUFFER_DESC index_desc {};
+    const auto vertex_end = mesh.offset + (std::uint64_t(draw.min_vertex) + draw.vertex_count) * mesh.stride;
+    const auto index_end = (std::uint64_t(draw.first_index) + std::uint64_t(draw.primitive_count) * 3) * sizeof(WORD);
+    if(FAILED(mesh.vertices->GetDesc(&vertex_desc)) || FAILED(mesh.indices->GetDesc(&index_desc))
+        || ((vertex_desc.Usage | index_desc.Usage) & D3DUSAGE_DYNAMIC) != 0
+        || vertex_desc.Pool != D3DPOOL_DEFAULT || index_desc.Pool != D3DPOOL_DEFAULT
+        || index_desc.Format != D3DFMT_INDEX16 || vertex_end > vertex_desc.Size || index_end > index_desc.Size) {
+        return {};
+    }
+
+    mesh.draw = draw;
+    return mesh;
+}
+
+bool queue_postprocess(IDirect3DDevice9* device, const object_context& object, A3d_Channel* geometry, d3d_pass::route_id route,
+    const std::shared_ptr<postprocess_requests>& requests = {}, const d3d9::indexed_draw* draw = nullptr, int replacement = -1) noexcept
 {
     if(g_postprocess_count == g_postprocess_draws.size()) {
         if(!std::exchange(g_warned_postprocess_limit, true)) {
             log::write(-1, "warning", "tw.dx.object3d_ch:on_postprocess", "effect draw limit reached");
         }
-        return;
+        return false;
     }
 
-    auto& entry = g_postprocess_draws[g_postprocess_count];
+    const auto index = g_postprocess_count;
+    auto& entry = g_postprocess_draws[index];
     const char* const group = tw::engine::channels::address_of(geometry, entry.geometry_index);
     if(group == nullptr) {
-        return;
+        return false;
     }
     const std::string_view path(group);
     if(path.size() >= entry.group.size() || !read_scene_transforms(device, entry.transforms)) {
-        return;
+        return false;
     }
 
+    auto& queue = g_postprocess_queues[route];
+    const bool empty = queue.first == k_no_postprocess_draw;
     postprocess_targets targets;
-    if(!read_postprocess_targets(device, targets) || (g_postprocess_count != 0 && !matches_postprocess_targets(targets))) {
-        return;
+    if(!read_postprocess_targets(device, targets) || (!empty && !matches_postprocess_targets(queue.targets, targets))) {
+        return false;
     }
-    if(g_postprocess_count == 0) {
-        g_postprocess_targets = std::move(targets);
+
+    const bool wants_mesh = requests != nullptr && std::ranges::any_of(*requests, [](const postprocess_request& request) {
+        return request.capture != mesh_capture::none;
+    });
+    if(wants_mesh && draw != nullptr && d3d_pass::supports_mesh_capture(route, object.channel, path, entry.geometry_index)) {
+        entry.mesh = capture_mesh(device, *draw);
+    }
+    if(replacement >= 0 && !entry.mesh.vertices) {
+        return false;
     }
 
     std::ranges::copy(path, entry.group.begin());
     entry.group[path.size()] = '\0';
     entry.subscribers = object.subscribers;
+    entry.requests = requests;
+    entry.replaced_by = replacement;
+    entry.replacement_drawn = false;
+    entry.next = k_no_postprocess_draw;
+    if(empty) {
+        queue.targets = std::move(targets);
+        queue.first = index;
+    }
+    else {
+        g_postprocess_draws[queue.last].next = index;
+    }
+    queue.last = index;
     ++g_postprocess_count;
+    return true;
 }
 
-void dispatch_postprocess() noexcept
+void dispatch_postprocess(d3d_pass::route_id route) noexcept
 {
+    if(!g_in_engine_pass || g_context != nullptr) {
+        return;
+    }
+
+    auto& queue = g_postprocess_queues[route];
+    if(queue.first == k_no_postprocess_draw) {
+        return;
+    }
+
     auto* const device = usable_device();
-    if(g_postprocess_count == 0 || !g_in_engine_pass || device == nullptr || g_context != nullptr) {
+    if(device == nullptr) {
+        clear_postprocess_queue(queue);
         return;
     }
 
     postprocess_targets actual;
-    if(!read_postprocess_targets(device, actual) || !matches_postprocess_targets(actual)) {
+    if(!read_postprocess_targets(device, actual) || !matches_postprocess_targets(queue.targets, actual)) {
         if(!std::exchange(g_warned_postprocess_target, true)) {
             log::write(-1, "warning", "tw.dx.object3d_ch:on_postprocess", "scene targets or viewport changed before the effect phase");
         }
-        clear_postprocess();
+        clear_postprocess_queue(queue);
         return;
     }
+    queue.last_destination = tw::engine::frame::count();
     // Drop the extra COM references before Lua runs. The device keeps the targets bound.
     actual = {};
-    g_postprocess_targets = {};
+    queue.targets = {};
 
     const auto epoch = g_device_epoch;
-    for(std::size_t i = 0; i < g_postprocess_count && epoch == g_device_epoch; ++i) {
-        auto& draw = g_postprocess_draws[i];
+    for(auto index = queue.first; index != k_no_postprocess_draw; index = g_postprocess_draws[index].next) {
+        auto& draw = g_postprocess_draws[index];
         const auto subscribers = draw.subscribers;
+        if(epoch != g_device_epoch || subscribers == nullptr) {
+            break;
+        }
+
         frame_context context { device };
         context.postprocess = &draw;
         g_context = &context;
         for(const auto& subscriber : *subscribers) {
-            if(epoch != g_device_epoch || g_postprocess_count == 0) {
+            if(epoch != g_device_epoch || draw.subscribers == nullptr) {
                 break;
             }
             if(subscriber.kind == draw_callback::postprocess) {
@@ -607,7 +771,7 @@ void dispatch_postprocess() noexcept
         }
         g_context = nullptr;
     }
-    clear_postprocess();
+    clear_postprocess_queue(queue);
 }
 
 bool supports_material(IDirect3DDevice9* device, const d3d9::indexed_draw& draw) noexcept
@@ -665,11 +829,31 @@ HRESULT wrap_indexed_geometry(IDirect3DDevice9* device, const d3d9::indexed_draw
         return draw.replay(device);
     }
 
+    const auto can_queue = [&] {
+        return g_indexed_settings == settings && g_object != nullptr && settings->postprocess_geometry != nullptr
+            && draw.primitive == D3DPT_TRIANGLELIST && draw.primitive_count != 0
+            && settings->postprocess_route == d3d_pass::current_postprocess_route() && usable_device() == device;
+    };
+    if(settings->postprocess && settings->material == nullptr && settings->masks.count == 0 && settings->empty()
+        && can_queue() && g_object->settings.empty()) {
+        const auto route = settings->postprocess_route;
+        const auto preceding_frame = g_postprocess_queues[route].last_destination;
+        if(preceding_frame && *preceding_frame + 1 == tw::engine::frame::count()) {
+            const auto replacement = std::ranges::find_if(*settings->postprocess, [](const postprocess_request& request) {
+                return request.capture == mesh_capture::replace && tw::lua::sched::runnable(request.owner);
+            });
+            if(replacement != settings->postprocess->end()
+                && queue_postprocess(device, *g_object, settings->postprocess_geometry, route,
+                    settings->postprocess, &draw, replacement->owner)) {
+                return D3D_OK;
+            }
+        }
+    }
+
     const HRESULT result = settings->material != nullptr ? draw_material(device, draw, *settings->material) : draw.replay(device);
     // The pair's state has already been restored. The mask still uses the stock vertex inputs.
-    if(SUCCEEDED(result) && g_indexed_settings == settings && settings->postprocess_geometry != nullptr
-        && draw.primitive == D3DPT_TRIANGLELIST && draw.primitive_count != 0 && usable_device() == device) {
-        queue_postprocess(device, *g_object, settings->postprocess_geometry);
+    if(SUCCEEDED(result) && can_queue()) {
+        queue_postprocess(device, *g_object, settings->postprocess_geometry, settings->postprocess_route, settings->postprocess, &draw);
     }
     if(SUCCEEDED(result) && g_indexed_settings == settings && settings->masks.count != 0) {
         const auto frame = tw::engine::frame::count();
@@ -700,8 +884,11 @@ void draw_geometry(
     if(object.has_geometry_subscribers) {
         collect_draw_settings(object, device, overrides, channel);
     }
-    if(object.has_postprocess_subscribers && d3d_pass::allows_postprocess()) {
-        overrides.postprocess_geometry = channel;
+    if(object.has_postprocess_subscribers) {
+        overrides.postprocess_route = d3d_pass::current_postprocess_route();
+        if(overrides.postprocess_route != d3d_pass::k_no_route) {
+            overrides.postprocess_geometry = channel;
+        }
     }
     if((overrides.material != nullptr || overrides.masks.count != 0 || overrides.postprocess_geometry != nullptr)
         && object.epoch == g_device_epoch) {
@@ -878,6 +1065,9 @@ void detach_hud() noexcept
 void on_group_unloading(A3d_ChannelGroup* group, groups::generation generation) noexcept
 {
     clear_postprocess();
+    for(auto& queue : g_postprocess_queues) {
+        queue.last_destination.reset();
+    }
     d3d_pass::forget_group(group);
     if(g_hud_group == group) {
         // The group teardown already removed the shim.
@@ -897,6 +1087,20 @@ void on_group_unloading(A3d_ChannelGroup* group, groups::generation generation) 
     if(g_objects.empty()) {
         object_data::request(nullptr);
     }
+}
+
+void refresh_render_passes(bool wanted, bool postprocess) noexcept
+{
+    d3d_pass::postprocess_callbacks callbacks;
+    if(postprocess) {
+        if(g_postprocess_queues.empty()) {
+            g_postprocess_queues.resize(d3d_pass::postprocess_route_count());
+        }
+
+        callbacks = { &dispatch_postprocess, &finish_postprocess_world };
+    }
+
+    d3d_pass::refresh(wanted, callbacks);
 }
 
 void begin_frame() noexcept
@@ -938,7 +1142,7 @@ void begin_frame() noexcept
         }
     }
     if(g_geometry_subscriptions != 0 || g_postprocess_subscriptions != 0) {
-        d3d_pass::refresh(true, g_postprocess_subscriptions != 0 ? &dispatch_postprocess : nullptr);
+        refresh_render_passes(true, g_postprocess_subscriptions != 0);
     }
 
     g_device_changed = false;
@@ -962,6 +1166,7 @@ void on_device_ready() noexcept
     g_warned_material = false;
     g_warned_postprocess_limit = false;
     g_warned_postprocess_target = false;
+    g_warned_undrawn_replacement = false;
     g_caps = {};
     if(g_device_ready) {
         g_device->GetDeviceCaps(&g_caps);
@@ -986,6 +1191,9 @@ void after_reset() noexcept
 void before_reset() noexcept
 {
     clear_postprocess();
+    for(auto& queue : g_postprocess_queues) {
+        queue.last_destination.reset();
+    }
     tw::lua::api::tw_dx_end();
     targets::restore_capture();
     if(auto* const scope = std::exchange(g_material_scope, nullptr)) {
@@ -1065,6 +1273,11 @@ bool dispatching() noexcept
 
 void drop_owner(int owner) noexcept
 {
+    for(auto& draw : std::span(g_postprocess_draws).first(g_postprocess_count)) {
+        if(draw.requests) {
+            std::erase_if(*draw.requests, [owner](const postprocess_request& request) { return request.owner == owner; });
+        }
+    }
     targets::drop_owner(owner);
 }
 
@@ -1077,7 +1290,7 @@ bool is_object(A3d_Channel* channel, int api_version) noexcept
         && tw::engine::vtable::slot_is_code(channel, sizeof(void*));
 }
 
-bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::uint64_t order, draw_callback kind) noexcept
+bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::uint64_t order, draw_callback kind, int owner) noexcept
 {
     const auto generation = groups::generation_of(group);
     auto at = find_object(channel);
@@ -1100,7 +1313,7 @@ bool subscribe_draw(A3d_Channel* channel, A3d_ChannelGroup* group, int id, std::
         object_data::request(&wrap_stream);
     }
     auto& subscribers = edit_subscribers(**at);
-    subscribers.insert(std::ranges::upper_bound(subscribers, order, {}, &draw_subscriber::order), { id, order, kind });
+    subscribers.insert(std::ranges::upper_bound(subscribers, order, {}, &draw_subscriber::order), { id, order, kind, owner });
     if(kind == draw_callback::geometry) {
         ++(*at)->geometry_subscribers;
         ++g_geometry_subscriptions;
@@ -1158,8 +1371,82 @@ namespace
 bool valid_token(std::uint64_t token) noexcept
 {
     return g_context != nullptr && token != 0 && token == g_context->token && usable_device() == g_context->device
-        && (g_context->postprocess == nullptr || g_postprocess_count != 0)
+        && (g_context->postprocess == nullptr || g_context->postprocess->subscribers != nullptr)
         && tw::lua::sched::current_owner() == g_context->owner;
+}
+
+bool can_request_postprocess(std::uint64_t token) noexcept
+{
+    return valid_token(token) && g_context->geometry != nullptr && g_context->object_settings != nullptr && g_object != nullptr
+        && tw::lua::api::tw_dx_geometry_access(g_context->owner) != 0
+        && std::ranges::any_of(*g_object->subscribers, [](const draw_subscriber& subscription) {
+               return subscription.kind == draw_callback::postprocess && subscription.owner == g_context->owner;
+           });
+}
+
+const postprocess_request* current_postprocess_request() noexcept
+{
+    const auto& requests = g_context->postprocess->requests;
+    if(requests == nullptr) {
+        return nullptr;
+    }
+
+    const auto request = std::ranges::find(*requests, g_context->owner, &postprocess_request::owner);
+    return request == requests->end() ? nullptr : &*request;
+}
+
+void commit_postprocess_request(frame_context& context)
+{
+    auto& pending = context.pending_postprocess;
+    if((pending.capture == mesh_capture::none && !pending.data) || d3d_pass::current_postprocess_route() == d3d_pass::k_no_route) {
+        return;
+    }
+
+    auto& requests = context.object_settings->postprocess;
+    if(!requests) {
+        requests = std::make_shared<postprocess_requests>();
+    }
+
+    const auto previous = std::ranges::find(*requests, context.owner, &postprocess_request::owner);
+    if(previous == requests->end()) {
+        pending.owner = context.owner;
+        requests->push_back(std::move(pending));
+        return;
+    }
+
+    if(pending.capture != mesh_capture::none) {
+        previous->capture = pending.capture;
+    }
+    if(pending.data) {
+        previous->data = std::move(pending.data);
+    }
+}
+
+bool prepare_postprocess_draw(d3d9::state_scope& scope) noexcept
+{
+    const auto& settings = g_context->pending;
+    scope.fvf(k_effect_fvf);
+    scope.render_state(D3DRS_ZENABLE, D3DZB_TRUE);
+    scope.render_state(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    scope.render_state(D3DRS_ZWRITEENABLE, FALSE);
+    scope.render_state(D3DRS_STENCILENABLE, FALSE);
+    scope.render_state(D3DRS_ALPHATESTENABLE, FALSE);
+    scope.render_state(D3DRS_ALPHABLENDENABLE, TRUE);
+    scope.render_state(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    scope.render_state(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    scope.render_state(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    scope.render_state(D3DRS_CULLMODE, D3DCULL_NONE);
+    scope.render_state(D3DRS_FILLMODE, D3DFILL_SOLID);
+    scope.render_state(D3DRS_FOGENABLE, FALSE);
+    scope.render_state(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
+    if(!settings.apply_states(scope) || !settings.material->shaders.apply(scope)) {
+        return false;
+    }
+
+    if(settings.material->transform_first >= 0) {
+        scope.vertex_constants(static_cast<UINT>(settings.material->transform_first), g_context->postprocess->transforms);
+    }
+    return scope.complete();
 }
 
 d3d9::state_scope& frame_scope() noexcept
@@ -1261,6 +1548,33 @@ bool overlaps(UINT first, UINT count, UINT other_first, UINT other_count) noexce
 
 namespace tw::lua::api
 {
+int dx_set_postprocess_data(lua_State* lua) noexcept
+{
+    if(g_context == nullptr || !can_request_postprocess(g_context->token)) {
+        lua_pushinteger(lua, E_HANDLE);
+        return 1;
+    }
+
+    lua_pushvalue(lua, 1);
+    g_context->pending_postprocess.data.emplace(luaL_ref(lua, LUA_REGISTRYINDEX));
+    lua_pushinteger(lua, S_OK);
+    return 1;
+}
+
+int dx_postprocess_data(lua_State* lua) noexcept
+{
+    if(g_context != nullptr && valid_token(g_context->token) && g_context->postprocess != nullptr) {
+        const auto* const request = current_postprocess_request();
+        if(request != nullptr && request->data && request->data->value >= 0) {
+            lua_rawgeti(lua, LUA_REGISTRYINDEX, request->data->value);
+            return 1;
+        }
+    }
+
+    lua_pushnil(lua);
+    return 1;
+}
+
 int tw_dx_access(int owner) noexcept
 {
     if(owner < 0 || (owner != vm::loading_owner() && owner != sched::current_owner())) {
@@ -1314,6 +1628,7 @@ void tw_dx_finish_draw(int keep) noexcept
     if(keep && g_context != nullptr && g_context->object_settings != nullptr
         && g_context->token != 0 && usable_device() == g_context->device) {
         g_context->object_settings->merge(g_context->pending);
+        commit_postprocess_request(*g_context);
     }
 }
 
@@ -1709,33 +2024,66 @@ HRESULT tw_dx_draw_effect(std::uint64_t token, const void* vertices, UINT count)
 
     auto* const device = g_context->device;
     d3d9::state_scope scope(device);
-    scope.fvf(D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1);
-    scope.render_state(D3DRS_ZENABLE, D3DZB_TRUE);
-    scope.render_state(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-    scope.render_state(D3DRS_ZWRITEENABLE, FALSE);
-    scope.render_state(D3DRS_STENCILENABLE, FALSE);
-    scope.render_state(D3DRS_ALPHATESTENABLE, FALSE);
-    scope.render_state(D3DRS_ALPHABLENDENABLE, TRUE);
-    scope.render_state(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-    scope.render_state(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-    scope.render_state(D3DRS_BLENDOP, D3DBLENDOP_ADD);
-    scope.render_state(D3DRS_CULLMODE, D3DCULL_NONE);
-    scope.render_state(D3DRS_FILLMODE, D3DFILL_SOLID);
-    scope.render_state(D3DRS_FOGENABLE, FALSE);
-    scope.render_state(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
-    if(!settings.apply_states(scope) || !settings.material->shaders.apply(scope)) {
-        return E_FAIL;
-    }
-    if(settings.material->transform_first >= 0) {
-        scope.vertex_constants(static_cast<UINT>(settings.material->transform_first), g_context->postprocess->transforms);
-    }
-    if(!scope.complete()) {
+    if(!prepare_postprocess_draw(scope)) {
         return E_FAIL;
     }
 
     g_material_scope = &scope;
     const HRESULT result = draw_up(device, D3DPT_TRIANGLELIST, count / 3, vertices, sizeof(effect_vertex));
     g_material_scope = nullptr;
+    return result;
+}
+
+HRESULT tw_dx_capture_mesh(std::uint64_t token, int replace) noexcept
+{
+    if(!can_request_postprocess(token)) {
+        return E_HANDLE;
+    }
+
+    g_context->pending_postprocess.capture = replace != 0 ? mesh_capture::replace : mesh_capture::overlay;
+    return S_OK;
+}
+
+int tw_dx_mesh_deferred(std::uint64_t token) noexcept
+{
+    return valid_token(token) && g_context->postprocess != nullptr && g_context->postprocess->replaced_by == g_context->owner;
+}
+
+HRESULT tw_dx_draw_captured(std::uint64_t token) noexcept
+{
+    if(!valid_token(token) || g_context->postprocess == nullptr) {
+        return E_HANDLE;
+    }
+
+    auto& source = *g_context->postprocess;
+    const auto* const request = current_postprocess_request();
+    if(!source.mesh.vertices || request == nullptr || request->capture == mesh_capture::none) {
+        return D3DERR_NOTAVAILABLE;
+    }
+    if(g_context->pending.material == nullptr) {
+        return E_INVALIDARG;
+    }
+
+    auto* const device = g_context->device;
+    d3d9::state_scope scope(device);
+    if(!prepare_postprocess_draw(scope)) {
+        return E_FAIL;
+    }
+
+    scope.stream_source(0, source.mesh.vertices.get(), source.mesh.offset, source.mesh.stride);
+    scope.indices(source.mesh.indices.get());
+    if(!scope.complete()) {
+        return E_FAIL;
+    }
+
+    const auto draw = source.mesh.draw;
+    g_material_scope = &scope;
+    const HRESULT result = draw.replay(device);
+    g_material_scope = nullptr;
+    scope.restore();
+    if(SUCCEEDED(result) && tw_dx_mesh_deferred(token)) {
+        source.replacement_drawn = true;
+    }
     return result;
 }
 } // namespace tw::lua::api

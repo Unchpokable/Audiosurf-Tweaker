@@ -59,6 +59,9 @@ local SIG = {
     tw_dx_diffuse         = "int32_t (*)(uint64_t)",
     tw_dx_draw_up         = "int32_t (*)(uint64_t, uint32_t, uint32_t, const void*)",
     tw_dx_draw_effect     = "int32_t (*)(uint64_t, const void*, uint32_t)",
+    tw_dx_capture_mesh    = "int32_t (*)(uint64_t, int)",
+    tw_dx_mesh_deferred  = "int (*)(uint64_t)",
+    tw_dx_draw_captured  = "int32_t (*)(uint64_t)",
 
     -- api_core
     tw_script_enter       = "int (*)(int, int)",
