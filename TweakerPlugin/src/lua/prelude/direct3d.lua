@@ -3,6 +3,7 @@ local C = S.C
 local ffi = require("ffi")
 local caller_owner = S.caller_owner
 local set_postprocess_data, postprocess_data = S.dx_set_postprocess_data, S.dx_postprocess_data
+local captured_world = S.dx_captured_world
 
 local device_type, viewport_type, vertices_type, effect_vertices_type, dword_type, matrix_type
 
@@ -396,6 +397,14 @@ function methods:capture_mesh(mode)
     return C.tw_dx_capture_mesh(tokens[self] or 0, mode == "replace" and 1 or 0)
 end
 
+function methods:captured_world(out)
+    if out ~= nil and type(out) ~= "table" then
+        error("captured_world expects an optional matrix table", 2)
+    end
+    if C.tw_dx_render_pass(tokens[self] or 0) < 0 then return nil, -2147024890 end -- E_HANDLE
+    return captured_world(out)
+end
+
 function methods:mesh_deferred()
     return C.tw_dx_mesh_deferred(tokens[self] or 0) ~= 0
 end
@@ -551,4 +560,5 @@ S.api_param_types = {
     ["StateStack:bind_texture"] = { sampler = "integer", target = "tw.RenderTarget|nil" },
     ["StateStack:set_postprocess_data"] = { value = "any" },
     ["StateStack:capture_mesh"] = { mode = "'overlay'|'replace'|nil" },
+    ["StateStack:captured_world"] = { out = "number[]|nil" },
 }

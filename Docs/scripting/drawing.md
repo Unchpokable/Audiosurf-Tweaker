@@ -2,6 +2,9 @@
 
 [← back to the index](../scripting.md)
 
+For drawing in the game world, changing materials, or rendering under the stock HUD, see
+[Direct3D 9 scripting](direct3d.md).
+
 Everything a script draws happens inside `tw.on_frame`, in immediate mode: there are no objects to
 create and nothing persists. What you draw this frame is what is on screen this frame.
 

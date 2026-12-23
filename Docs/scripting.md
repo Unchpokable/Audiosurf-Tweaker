@@ -47,6 +47,7 @@ Read these in order the first time. After that they stand alone.
 | **[Reading and writing the game](scripting/channels.md)** | Channel accessors, values, text, vectors, tables, and how to handle the fact that nothing is available immediately. |
 | **[Reacting and intercepting](scripting/hooks.md)** | Running code when the game does something, and stopping the game from doing it. |
 | **[Drawing](scripting/drawing.md)** | The HUD API: text, shapes, measurement, colours, and laying out against the overlay. |
+| **[Direct3D 9 scripting](scripting/direct3d.md)** | Gameplay drawing, object materials and HLSL, depth-aware postprocessing, and render targets with working Lua examples. |
 | **[Menu tabs](scripting/menus.md)** | Your script's own tab in the overlay menu: switches, sliders, choices, colours, buttons, lists — and reading what the player set. |
 | **[Saving data](scripting/storage.md)** | A folder of your own for settings and data: text and JSON, kept between sessions. |
 | **[Worked examples](scripting/examples.md)** | Probes written to answer a question about the game, and one settings tab that survives a restart, annotated. Not shipped with the plugin — copy one in when you want it. |

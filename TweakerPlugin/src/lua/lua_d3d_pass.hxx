@@ -18,6 +18,8 @@ struct postprocess_callbacks {
     void (*finish_world)() noexcept = nullptr;
 };
 
+enum class mesh_capture_policy { none, overlay, replace };
+
 void refresh(bool wanted, postprocess_callbacks postprocess = {}) noexcept;
 void forget_group(A3d_ChannelGroup* group) noexcept;
 void clear() noexcept;
@@ -25,5 +27,6 @@ void clear() noexcept;
 [[nodiscard]] bool allows_mask_capture() noexcept;
 [[nodiscard]] std::size_t postprocess_route_count() noexcept;
 [[nodiscard]] route_id current_postprocess_route() noexcept;
-[[nodiscard]] bool supports_mesh_capture(route_id route, A3d_Channel* object, std::string_view geometry_group, int geometry) noexcept;
+[[nodiscard]] mesh_capture_policy mesh_policy(route_id route, A3d_Channel* object, A3d_Channel* geometry,
+    std::string_view geometry_group, int geometry_index) noexcept;
 } // namespace tw::lua::d3d_pass

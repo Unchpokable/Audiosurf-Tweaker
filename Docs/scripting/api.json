@@ -338,6 +338,7 @@
     "StateStack:bind_texture": { "kind": "function", "params": ["sampler", "target"], "param_types": { "sampler": "integer", "target": "tw.RenderTarget|nil" }, "since": 10 },
     "StateStack:capture_mask": { "kind": "function", "params": ["target", "depth"], "param_types": { "target": "tw.RenderTarget", "depth": "'scene'|'none'|nil" }, "since": 10 },
     "StateStack:capture_mesh": { "kind": "function", "params": ["mode"], "param_types": { "mode": "'overlay'|'replace'|nil" }, "since": 10 },
+    "StateStack:captured_world": { "kind": "function", "params": ["out"], "param_types": { "out": "number[]|nil" }, "since": 10 },
     "StateStack:clear_target": { "kind": "function", "params": ["color"], "param_types": { "color": "integer" }, "since": 10 },
     "StateStack:diffuse": { "kind": "function", "params": [], "since": 6 },
     "StateStack:draw_captured": { "kind": "function", "params": [], "since": 10 },

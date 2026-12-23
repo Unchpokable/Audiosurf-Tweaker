@@ -222,6 +222,8 @@ bool run_prelude(lua_State* lua) noexcept
     lua_setfield(lua, shared, "dx_set_postprocess_data");
     lua_pushcfunction(lua, tw::lua::api::dx_postprocess_data);
     lua_setfield(lua, shared, "dx_postprocess_data");
+    lua_pushcfunction(lua, tw::lua::api::dx_captured_world);
+    lua_setfield(lua, shared, "dx_captured_world");
 
     for(const tw::lua::prelude::section& section : tw::lua::prelude::sections()) {
         if(luaL_loadbuffer(lua, section.source.data(), section.source.size(), section.chunk_name) != 0) {

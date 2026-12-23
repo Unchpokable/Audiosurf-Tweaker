@@ -20,6 +20,7 @@ namespace tw::lua::api
 {
 int dx_set_postprocess_data(lua_State* lua) noexcept;
 int dx_postprocess_data(lua_State* lua) noexcept;
+int dx_captured_world(lua_State* lua) noexcept;
 
 extern "C" {
 int tw_dx_access(int owner) noexcept;

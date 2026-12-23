@@ -439,11 +439,9 @@ function Object3DChannel:on_draw(fn) end
 ---@param fn fun(device: any, state: tw.StateStack)
 function Object3DChannel:on_geometry(fn) end
 
----API 10. Registers `fn(state)` at script load or in `tw.on_ready`. The callback runs after the road
----for each successful indexed triangle draw of this object in the supported main traffic branch. Road
----reflections and other passes are skipped. The host skips the callback if the color target, depth
----surface or viewport changed. Up to 256 source draws per frame can queue an effect. Set the base
----material in `on_draw` or `on_geometry`.
+---API 10. Registers `fn(state)` at script load or in `tw.on_ready`. The callback runs for successful
+---indexed triangle draws of this object in supported main-world branches for traffic, road, lane
+---lines, shoulders, the player model and puzzle tiles.
 ---
 ---`object:on_postprocess(fn)`
 ---@param fn fun(state: tw.StateStack)
@@ -551,13 +549,22 @@ function StateStack:capture_mask(target, depth) end
 
 ---API 10, inside `object:on_geometry`, with an `on_postprocess` callback registered by the same script
 ---on that object. Request `"overlay"` (the default) to retain the source mesh for additional draws.
----Request `"replace"` to move the entire draw to the late phase. Both modes reuse the source vertex
----and index buffers. The supported source is the indexed main traffic mesh `RenderCommon #4339 /
----#4368` with an `XYZ | NORMAL | TEX1` stream and 16-bit indices.
+---Request `"replace"` to move the source draw to the late phase. Both modes reuse the source vertex
+---and index buffers. The host checks the expected vertex layout, 16-bit indices and the bounds of
+---non-dynamic D3D9 buffers.
 ---
 ---`state:capture_mesh(mode)` → HRESULT
 ---@param mode 'overlay'|'replace'|nil
 function StateStack:capture_mesh(mode) end
+
+---API 10, inside `object:on_postprocess`, after a successful mesh capture for this script. Returns 16
+---numbers in row-major order (`_11` through `_44`), copied from the World matrix at the source indexed
+---draw. Pass an optional `number[]` to reuse it. The method writes positions 1 through 16 and returns
+---that same table with `S_OK`. The values remain usable after the callback, including on later frames.
+---
+---`state:captured_world(out)` → matrix or nil, HRESULT
+---@param out number[]|nil
+function StateStack:captured_world(out) end
 
 ---API 10, inside `with_target`. Clears just the color of the script's current target to a packed
 ---`0xAARRGGBB` value. The game's target and depth are never cleared by this method.
@@ -577,6 +584,7 @@ function StateStack:diffuse() end
 ---`transforms` option to bind the original world, view and projection matrices. Returns
 ---`D3DERR_NOTAVAILABLE` if this script did not obtain a mesh for this draw. The host releases the mesh
 ---and attached data when the queue is consumed or invalidated, including on device Reset.
+---`captured_world()` returns a copy of the matrix that can be saved independently of the mesh.
 ---
 ---`state:draw_captured()` → HRESULT
 function StateStack:draw_captured() end
@@ -646,8 +654,10 @@ function StateStack:postprocess_data() end
 ---API 10, inside `object:on_geometry`. Returns `"main"`, `"radial"`, `"reflection"`, or `"bloom"` for
 ---known game passes. Returns `"unknown"` when the call falls outside a recognized pass. Use it to
 ---select a pass even when several passes draw the same geometry into the same render target. Returns
----nil outside the owning geometry callback. Inside `on_postprocess`, returns the source traffic draw's
----`"unknown"` label.
+---nil outside the owning geometry callback. The road, lane, shoulder and puzzle routes do not change
+---the global classification: their `on_geometry` calls still report `"unknown"`, and every main player
+---model keeps `"main"`. Inside `on_postprocess`, every route reports the source draw's `"unknown"`
+---label.
 ---
 ---`state:render_pass()` → string or nil
 function StateStack:render_pass() end
@@ -1192,7 +1202,8 @@ function tw.warn(msg) end
 
 ---API 9. Starts background HLSL compilation with entry point `main`. Set `options.profile` to
 ---`"ps_3_0"`, `"vs_3_0"`, or `"ps_2_0"`. Source is limited to 1 MiB. Keep shader definitions in a
----single source file or string. Lua shaders have no `#include` resolver.
+---single source file or string. Lua shaders have no `#include` resolver. Each script can retain eight
+---jobs, including ready jobs.
 ---
 ---`tw.dx.compile_shader(source, options)` → ShaderJob or nil, reason
 ---@param source string
@@ -1202,7 +1213,8 @@ function tw.dx.compile_shader(source, options) end
 
 ---API 9. Starts background HLSL compilation with entry point `main`. Set `options.profile` to
 ---`"ps_3_0"`, `"vs_3_0"`, or `"ps_2_0"`. Source is limited to 1 MiB. Keep shader definitions in a
----single source file or string. Lua shaders have no `#include` resolver.
+---single source file or string. Lua shaders have no `#include` resolver. Each script can retain eight
+---jobs, including ready jobs.
 ---
 ---`tw.dx.compile_shader_file(name, options)` → ShaderJob or nil, reason
 ---@param name string

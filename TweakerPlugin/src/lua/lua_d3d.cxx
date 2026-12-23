@@ -42,10 +42,12 @@ constexpr UINT k_vertex_registers = 256;
 constexpr UINT k_pixel_registers = 224;
 constexpr D3DTRANSFORMSTATETYPE k_scene_transforms[] { D3DTS_WORLD, D3DTS_VIEW, D3DTS_PROJECTION };
 constexpr UINT k_scene_transform_registers = static_cast<UINT>(std::size(k_scene_transforms) * 4);
+constexpr int k_matrix_values = 16;
 constexpr UINT k_max_effect_vertices = 3072;
 constexpr std::size_t k_max_postprocess_draws = 256;
 constexpr std::size_t k_no_postprocess_draw = k_max_postprocess_draws;
 constexpr DWORD k_effect_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1;
+constexpr DWORD k_player_tex3_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX3;
 
 struct render_state_rule {
     DWORD state;
@@ -344,6 +346,8 @@ struct captured_mesh {
     std::unique_ptr<IDirect3DVertexBuffer9, release_resource> vertices;
     std::unique_ptr<IDirect3DIndexBuffer9, release_resource> indices;
     d3d9::indexed_draw draw {};
+    d3d_pass::mesh_capture_policy policy = d3d_pass::mesh_capture_policy::none;
+    DWORD fvf = 0;
     UINT offset = 0;
     UINT stride = 0;
 };
@@ -562,8 +566,8 @@ bool read_scene_transforms(IDirect3DDevice9* device, std::span<float, k_scene_tr
         if(FAILED(device->GetTransform(k_scene_transforms[i], &transform))) {
             return false;
         }
-        static_assert(sizeof(transform) == sizeof(float) * 16);
-        std::memcpy(values.data() + i * 16, &transform, sizeof(transform));
+        static_assert(sizeof(transform) == sizeof(float) * k_matrix_values);
+        std::memcpy(values.data() + i * k_matrix_values, &transform, sizeof(transform));
     }
     return std::ranges::all_of(values, [](float value) { return std::isfinite(value); });
 }
@@ -629,13 +633,25 @@ bool matches_postprocess_targets(const postprocess_targets& expected, const post
         && candidate.Height == viewport.Height && candidate.MinZ == viewport.MinZ && candidate.MaxZ == viewport.MaxZ;
 }
 
-captured_mesh capture_mesh(IDirect3DDevice9* device, const d3d9::indexed_draw& draw) noexcept
+bool capture_mode_allowed(mesh_capture mode, d3d_pass::mesh_capture_policy policy) noexcept
+{
+    return (mode == mesh_capture::overlay && policy != d3d_pass::mesh_capture_policy::none)
+        || (mode == mesh_capture::replace && policy == d3d_pass::mesh_capture_policy::replace);
+}
+
+captured_mesh capture_mesh(IDirect3DDevice9* device, const d3d9::indexed_draw& draw, d3d_pass::mesh_capture_policy policy) noexcept
 {
     DWORD fvf = 0;
-    if(draw.base_vertex != 0 || draw.vertex_count == 0 || FAILED(device->GetFVF(&fvf)) || fvf != k_effect_fvf) {
+    if(draw.base_vertex != 0 || draw.vertex_count == 0 || FAILED(device->GetFVF(&fvf))) {
         return {};
     }
 
+    const bool player_tex3 = policy == d3d_pass::mesh_capture_policy::overlay && fvf == k_player_tex3_fvf;
+    if(fvf != k_effect_fvf && !player_tex3) {
+        return {};
+    }
+
+    const auto expected_stride = sizeof(effect_vertex) + (player_tex3 ? 4 * sizeof(float) : 0);
     captured_mesh mesh;
     IDirect3DVertexBuffer9* stream = nullptr;
     IDirect3DIndexBuffer9* indices = nullptr;
@@ -643,7 +659,7 @@ captured_mesh capture_mesh(IDirect3DDevice9* device, const d3d9::indexed_draw& d
     mesh.vertices.reset(stream);
     const HRESULT indices_result = device->GetIndices(&indices);
     mesh.indices.reset(indices);
-    if(FAILED(stream_result) || FAILED(indices_result) || !mesh.vertices || !mesh.indices || mesh.stride != sizeof(effect_vertex)) {
+    if(FAILED(stream_result) || FAILED(indices_result) || !mesh.vertices || !mesh.indices || mesh.stride != expected_stride) {
         return {};
     }
 
@@ -659,6 +675,8 @@ captured_mesh capture_mesh(IDirect3DDevice9* device, const d3d9::indexed_draw& d
     }
 
     mesh.draw = draw;
+    mesh.policy = policy;
+    mesh.fvf = fvf;
     return mesh;
 }
 
@@ -693,8 +711,15 @@ bool queue_postprocess(IDirect3DDevice9* device, const object_context& object, A
     const bool wants_mesh = requests != nullptr && std::ranges::any_of(*requests, [](const postprocess_request& request) {
         return request.capture != mesh_capture::none;
     });
-    if(wants_mesh && draw != nullptr && d3d_pass::supports_mesh_capture(route, object.channel, path, entry.geometry_index)) {
-        entry.mesh = capture_mesh(device, *draw);
+    if(wants_mesh && draw != nullptr) {
+        const auto policy = d3d_pass::mesh_policy(route, object.channel, geometry, path, entry.geometry_index);
+        if(policy != d3d_pass::mesh_capture_policy::none
+            && (replacement < 0 || policy == d3d_pass::mesh_capture_policy::replace)
+            && std::ranges::any_of(*requests, [policy](const postprocess_request& request) {
+                   return capture_mode_allowed(request.capture, policy);
+               })) {
+            entry.mesh = capture_mesh(device, *draw, policy);
+        }
     }
     if(replacement >= 0 && !entry.mesh.vertices) {
         return false;
@@ -1395,6 +1420,13 @@ const postprocess_request* current_postprocess_request() noexcept
     return request == requests->end() ? nullptr : &*request;
 }
 
+bool has_postprocess_mesh() noexcept
+{
+    const auto& mesh = g_context->postprocess->mesh;
+    const auto* const request = current_postprocess_request();
+    return mesh.vertices && request != nullptr && capture_mode_allowed(request->capture, mesh.policy);
+}
+
 void commit_postprocess_request(frame_context& context)
 {
     auto& pending = context.pending_postprocess;
@@ -1422,10 +1454,10 @@ void commit_postprocess_request(frame_context& context)
     }
 }
 
-bool prepare_postprocess_draw(d3d9::state_scope& scope) noexcept
+bool prepare_postprocess_draw(d3d9::state_scope& scope, DWORD fvf) noexcept
 {
     const auto& settings = g_context->pending;
-    scope.fvf(k_effect_fvf);
+    scope.fvf(fvf);
     scope.render_state(D3DRS_ZENABLE, D3DZB_TRUE);
     scope.render_state(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
     scope.render_state(D3DRS_ZWRITEENABLE, FALSE);
@@ -1573,6 +1605,36 @@ int dx_postprocess_data(lua_State* lua) noexcept
 
     lua_pushnil(lua);
     return 1;
+}
+
+int dx_captured_world(lua_State* lua) noexcept
+{
+    if(g_context == nullptr || !valid_token(g_context->token) || g_context->postprocess == nullptr) {
+        lua_pushnil(lua);
+        lua_pushinteger(lua, E_HANDLE);
+        return 2;
+    }
+    if(!has_postprocess_mesh()) {
+        lua_pushnil(lua);
+        lua_pushinteger(lua, D3DERR_NOTAVAILABLE);
+        return 2;
+    }
+
+    if(lua_istable(lua, 1)) {
+        lua_pushvalue(lua, 1);
+    }
+    else {
+        lua_createtable(lua, k_matrix_values, 0);
+    }
+
+    const auto& transforms = g_context->postprocess->transforms;
+    for(int i = 0; i < k_matrix_values; ++i) {
+        lua_pushnumber(lua, transforms[i]);
+        lua_rawseti(lua, -2, i + 1);
+    }
+
+    lua_pushinteger(lua, S_OK);
+    return 2;
 }
 
 int tw_dx_access(int owner) noexcept
@@ -2024,7 +2086,7 @@ HRESULT tw_dx_draw_effect(std::uint64_t token, const void* vertices, UINT count)
 
     auto* const device = g_context->device;
     d3d9::state_scope scope(device);
-    if(!prepare_postprocess_draw(scope)) {
+    if(!prepare_postprocess_draw(scope, k_effect_fvf)) {
         return E_FAIL;
     }
 
@@ -2055,18 +2117,17 @@ HRESULT tw_dx_draw_captured(std::uint64_t token) noexcept
         return E_HANDLE;
     }
 
-    auto& source = *g_context->postprocess;
-    const auto* const request = current_postprocess_request();
-    if(!source.mesh.vertices || request == nullptr || request->capture == mesh_capture::none) {
+    if(!has_postprocess_mesh()) {
         return D3DERR_NOTAVAILABLE;
     }
     if(g_context->pending.material == nullptr) {
         return E_INVALIDARG;
     }
 
+    auto& source = *g_context->postprocess;
     auto* const device = g_context->device;
     d3d9::state_scope scope(device);
-    if(!prepare_postprocess_draw(scope)) {
+    if(!prepare_postprocess_draw(scope, source.mesh.fvf)) {
         return E_FAIL;
     }
 

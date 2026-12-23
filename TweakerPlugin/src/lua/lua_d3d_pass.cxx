@@ -15,6 +15,7 @@ namespace groups = tw::engine::groups;
 namespace shim = tw::framework::channel_shim;
 using tw::lua::d3d_pass::k_no_route;
 using tw::lua::d3d_pass::kind;
+using tw::lua::d3d_pass::mesh_capture_policy;
 using tw::lua::d3d_pass::postprocess_callbacks;
 using tw::lua::d3d_pass::route_id;
 
@@ -26,6 +27,10 @@ enum scope_bit : unsigned {
     bloom_scope = 1u << 4,
     traffic_scope = 1u << 5,
     traffic_reflection_scope = 1u << 6,
+    road_surface_scope = 1u << 7,
+    lane_lines_scope = 1u << 8,
+    shoulder_lines_scope = 1u << 9,
+    puzzle_blocks_scope = 1u << 10,
 };
 
 struct scope_rule {
@@ -56,7 +61,8 @@ struct postprocess_route {
     unsigned required_markers;
     channel_marker& destination;
     scope_rule execute;
-    std::span<const mesh_source> meshes;
+    bool capture_object_data = false;
+    const mesh_source* replacement_mesh = nullptr;
 };
 
 struct render_scope {
@@ -69,24 +75,54 @@ struct render_scope {
 constexpr GUID k_if_channel { 0x83783433, 0x179C, 0x4997, { 0xA4, 0xA5, 0xC6, 0xF8, 0x20, 0xCB, 0xFD, 0xB6 } };
 constexpr unsigned k_secondary_scopes = radial_scope | player_reflection_scope | bloom_scope;
 constexpr unsigned k_traffic_exclusions = player_scope | k_secondary_scopes | traffic_reflection_scope;
+constexpr unsigned k_world_stage_exclusions = k_secondary_scopes | traffic_reflection_scope | traffic_scope;
 constexpr scope_rule k_main_traffic { world_scope | traffic_scope, k_traffic_exclusions };
+constexpr scope_rule k_world_execute { world_scope, k_world_stage_exclusions };
 
-// Render markers and traffic/reflection: lua-dx-re-report.md §§11.3, 11.10.
-channel_marker g_scope_markers[] {
-    { "XX_StartHere", 45, "Do_RenderGameWorld", world_scope },
-    { "RenderCommon", 1, "Do_RenderPlayer", player_scope, kind::main },
-    { "Render_IndustrialTunnel", 3907, "Do_RadialBlurRender", radial_scope, kind::radial },
-    { "Render_IndustrialTunnel", 6949, "Do_RenderPlayerCarReflection", player_reflection_scope, kind::reflection },
-    { "Render_IndustrialTunnel", 1600, "Do_RenderBloomPass", bloom_scope, kind::bloom },
-    { "Render_IndustrialTunnel", 6434, "RenderTraffic", traffic_scope },
-    { "RenderCommon", 152, "If", traffic_reflection_scope, kind::unknown, k_if_channel },
+// Render markers and traffic/reflection: lua-dx-re-report.md §§11.3, 11.10, 11.12.
+// Road surface, lane, shoulder and puzzle entries are scoped by their own branches. Every
+// PlayerCarType main model branch and Portal Mode are reached through the main player marker.
+channel_marker g_world_marker { "XX_StartHere", 45, "Do_RenderGameWorld", world_scope };
+channel_marker g_player_marker { "RenderCommon", 1, "Do_RenderPlayer", player_scope, kind::main };
+channel_marker g_radial_marker { "Render_IndustrialTunnel", 3907, "Do_RadialBlurRender", radial_scope, kind::radial };
+channel_marker g_player_reflection_marker {
+    "Render_IndustrialTunnel", 6949, "Do_RenderPlayerCarReflection", player_reflection_scope, kind::reflection
 };
+channel_marker g_bloom_marker { "Render_IndustrialTunnel", 1600, "Do_RenderBloomPass", bloom_scope, kind::bloom };
+channel_marker g_traffic_marker { "Render_IndustrialTunnel", 6434, "RenderTraffic", traffic_scope };
+channel_marker g_traffic_reflection_marker { "RenderCommon", 152, "If", traffic_reflection_scope, kind::unknown, k_if_channel };
+channel_marker g_road_surface { "Render_IndustrialTunnel", 144, "Do_RenderRoadSurface", road_surface_scope };
+channel_marker g_lane_lines { "Render_IndustrialTunnel", 1027, "Do_LaneLines", lane_lines_scope };
+channel_marker g_shoulder_lines { "Render_IndustrialTunnel", 967, "Do_ShoulderLines", shoulder_lines_scope };
+channel_marker g_puzzle_blocks { "Render_IndustrialTunnel", 1920, "Do_RenderPuzzleBlocks", puzzle_blocks_scope };
 channel_marker g_road { "Render_IndustrialTunnel", 523, "Do_RenderRoad" };
 
-// Only retain mutable D3D resources for meshes whose lifetime and writes were checked on this route.
-constexpr mesh_source k_traffic_meshes[] { { "RenderCommon.cgr", 4339, 4368 } };
+channel_marker* g_scope_markers[] {
+    &g_world_marker,
+    &g_player_marker,
+    &g_radial_marker,
+    &g_player_reflection_marker,
+    &g_bloom_marker,
+    &g_traffic_marker,
+    &g_traffic_reflection_marker,
+    &g_road_surface,
+    &g_lane_lines,
+    &g_shoulder_lines,
+    &g_puzzle_blocks,
+};
+
+// Replacing the original draw changes scene composition. Only the traffic pair was checked for this.
+constexpr mesh_source k_traffic_replacement { "RenderCommon.cgr", 4339, 4368 };
 
 constexpr postprocess_route k_postprocess_routes[] {
+    // At the shared Do_RenderRoad exit, finish the road color before blending deferred traffic.
+    // Tune_Wall geometry is streamed and is not included in the capture/replace mesh list.
+    {
+        .capture = { world_scope | road_surface_scope, k_world_stage_exclusions },
+        .required_markers = road_surface_scope,
+        .destination = g_road,
+        .execute = k_world_execute,
+    },
     // The road writes the depth that occludes traffic. A verified reflection marker is mandatory
     // because that branch can draw the same traffic geometry.
     {
@@ -94,7 +130,39 @@ constexpr postprocess_route k_postprocess_routes[] {
         .required_markers = traffic_reflection_scope,
         .destination = g_road,
         .execute = { world_scope, k_traffic_exclusions | traffic_scope },
-        .meshes = k_traffic_meshes,
+        .replacement_mesh = &k_traffic_replacement,
+    },
+    // Lane and shoulder line objects are isolated by their Do_LaneLines / Do_ShoulderLines calls.
+    {
+        .capture = { world_scope | lane_lines_scope, k_world_stage_exclusions },
+        .required_markers = lane_lines_scope,
+        .destination = g_lane_lines,
+        .execute = k_world_execute,
+    },
+    {
+        .capture = { world_scope | shoulder_lines_scope, k_world_stage_exclusions },
+        .required_markers = shoulder_lines_scope,
+        .destination = g_shoulder_lines,
+        .execute = k_world_execute,
+    },
+    // Player main model: all PlayerCarType branches and Portal Mode are under the main player
+    // marker; reflection and radial blur use separate entries. The marker exit is after the car
+    // and before thrusters, blocks and tiles.
+    {
+        .capture = { world_scope | player_scope, k_world_stage_exclusions },
+        .required_markers = player_scope,
+        .destination = g_player_marker,
+        .execute = k_world_execute,
+        .capture_object_data = true,
+    },
+    // Puzzle tile grid and transition blocks: #1920 covers all four Tune_Forest batch objects and
+    // RenderCommon::Do_RenderTransitionBlocks in both presets; the bloom pre-pass is outside it.
+    // Tune_Forest geometry is dynamic and is not included in the capture/replace mesh list.
+    {
+        .capture = { world_scope | puzzle_blocks_scope, k_world_stage_exclusions },
+        .required_markers = puzzle_blocks_scope,
+        .destination = g_puzzle_blocks,
+        .execute = k_world_execute,
     },
 };
 
@@ -237,8 +305,8 @@ void refresh(bool wanted, postprocess_callbacks postprocess) noexcept
     g_postprocess = postprocess;
     if(revision_changed) {
         g_revision = revision;
-        for(auto& marker : g_scope_markers) {
-            attach(marker);
+        for(auto* marker : g_scope_markers) {
+            attach(*marker);
         }
     }
 
@@ -259,9 +327,9 @@ void refresh(bool wanted, postprocess_callbacks postprocess) noexcept
 void forget_group(A3d_ChannelGroup* group) noexcept
 {
     // Group unload has already retired the shims.
-    for(auto& marker : g_scope_markers) {
-        if(marker.group == group) {
-            forget_marker(marker);
+    for(auto* marker : g_scope_markers) {
+        if(marker->group == group) {
+            forget_marker(*marker);
         }
     }
     for(const auto& route : k_postprocess_routes) {
@@ -273,8 +341,8 @@ void forget_group(A3d_ChannelGroup* group) noexcept
 
 void clear() noexcept
 {
-    for(auto& marker : g_scope_markers) {
-        detach(marker);
+    for(auto* marker : g_scope_markers) {
+        detach(*marker);
     }
     for(const auto& route : k_postprocess_routes) {
         detach(route.destination);
@@ -311,25 +379,35 @@ route_id current_postprocess_route() noexcept
     return id != k_no_route && route_ready(k_postprocess_routes[id]) ? id : k_no_route;
 }
 
-bool supports_mesh_capture(route_id route, A3d_Channel* object, std::string_view geometry_group, int geometry) noexcept
+mesh_capture_policy mesh_policy(route_id route, A3d_Channel* object, A3d_Channel* geometry,
+    std::string_view geometry_group, int geometry_index) noexcept
 {
-    if(route >= std::size(k_postprocess_routes) || object == nullptr) {
-        return false;
+    if(route >= std::size(k_postprocess_routes)) {
+        return mesh_capture_policy::none;
+    }
+
+    const auto& definition = k_postprocess_routes[route];
+    if(definition.capture_object_data) {
+        // Procedural subclasses can rewrite the same buffers even when the vertex format matches.
+        return channel_kind::is_type(geometry, OBJECTDATA_CHANNEL_GUID) ? mesh_capture_policy::overlay : mesh_capture_policy::none;
+    }
+
+    const auto* const source = definition.replacement_mesh;
+    if(source == nullptr || object == nullptr || geometry_index != source->geometry) {
+        return mesh_capture_policy::none;
     }
 
     int object_index = -1;
     const char* const object_group = channels::address_of(object, object_index);
-    if(object_group == nullptr) {
-        return false;
+    if(object_group == nullptr || object_index != source->object) {
+        return mesh_capture_policy::none;
     }
 
     const auto basename_matches = [](std::string_view path, std::string_view name) {
         const auto basename = path.substr(path.find_last_of("/\\") + 1);
         return basename.size() == name.size() && _strnicmp(basename.data(), name.data(), name.size()) == 0;
     };
-    return std::ranges::any_of(k_postprocess_routes[route].meshes, [&](const mesh_source& source) {
-        return source.geometry == geometry && source.object == object_index && basename_matches(geometry_group, source.group)
-            && basename_matches(object_group, source.group);
-    });
+    return basename_matches(geometry_group, source->group) && basename_matches(object_group, source->group)
+        ? mesh_capture_policy::replace : mesh_capture_policy::none;
 }
 } // namespace tw::lua::d3d_pass

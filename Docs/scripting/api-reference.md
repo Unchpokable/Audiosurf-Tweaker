@@ -712,6 +712,8 @@ The names of the script's files, sorted.
 
 ## Direct3D 9
 
+See [Direct3D 9 scripting](direct3d.md) for callback selection and worked examples.
+
 ### `tw.dx`
 
 Available to approved scripts with `@api 6` or later and `@requires direct3d`.
@@ -796,17 +798,34 @@ includes both callbacks.
 ### `object:on_postprocess(fn)`
 
 API 10. Registers `fn(state)` at script load or in `tw.on_ready`.
-The callback runs after the road for each successful indexed triangle draw
-of this object in the supported main traffic branch. Road reflections and
-other passes are skipped. The host skips the callback if the color target,
-depth surface or viewport changed. Up to 256 source draws per frame can
-queue an effect. Set the base material in `on_draw` or `on_geometry`.
+The callback runs for successful indexed triangle draws of this object in
+supported main-world branches for traffic, road, lane lines, shoulders,
+the player model and puzzle tiles.
 
-Inside this callback, `state:geometry()` identifies the original mesh.
-Use `state:shader_pair` with `transforms` to bind the captured matrices,
-then `state:draw_effect` to draw your own geometry. A matching request
-from `on_geometry` also lets you redraw a supported game mesh or read
-the Lua value recorded for this draw.
+| Source | Late point | Notes |
+|---|---|---|
+| Traffic `RenderCommon #4339` | exit of `Render_IndustrialTunnel #523 Do_RenderRoad` | Main traffic only. Mesh capture supports `#4339 / #4368` in overlay and replace modes. |
+| Road `Render_IndustrialTunnel #7477 ZZRoadSurfaceWhite` | exit of `#523 Do_RenderRoad` | All three `Tune_Wall` LODs through `#144 Do_RenderRoadSurface`; overlay only. |
+| Lane lines `#1240 / #7486 / #1191 / #1353 / #1036` | exit of `#1027 Do_LaneLines` | Includes the optional four-lane branch; the effect runs beside the stock lane draws. |
+| Shoulder lines `#5713 / #6423` | exit of `#967 Do_ShoulderLines` | The effect runs beside the stock shoulder draws; Normal and Minimalist order them differently around the road. |
+| Player car main model: every `PlayerCarType` branch (`Rocket2`, `Skinny`, `Beatmobile`, `Ovol`, `Sword`, `Rocket`, `DragWarp`, `Sword2`, `Sword3`, `Ovol2`, `Boomer`, `Vegas`, `Boomer2`, `RocketPro`, `EraserElite`) and Portal Mode | exit of `RenderCommon #1 Do_RenderPlayer` | Main player branch only. Overlay capture accepts compatible `3D ObjectData` draws selected by the script. The callback also covers transparent hull panels and in-branch `Tune_Thruster` draws on supported branches. |
+| Puzzle tile grid and transition blocks (`RenderCommon #3573 / #3692 / #3970 / #4141`, `#2608`) | exit of `Render_IndustrialTunnel #1920 Do_RenderPuzzleBlocks` | Both presets, main world only; the Normal bloom pre-pass is excluded. Overlay only. |
+
+Road reflections and other secondary passes are skipped for the traffic route.
+At the shared road exit, road effects run before deferred traffic so
+translucent block draws blend with the finished road color.
+The host skips a queued callback if the color target, depth surface or
+viewport changed. Up to 256 source draws per frame share one queue budget
+across all routes. Set the base material in `on_draw` or `on_geometry`.
+
+Inside this callback, `state:geometry()` identifies the original geometry
+(the selected `Tune_Wall` LOD, tile batch, or `3D ObjectData`). Use
+`state:shader_pair` with `transforms` to bind the captured matrices, then
+`state:draw_effect` to draw your own geometry. A matching `capture_mesh`
+request from `on_geometry` lets you read the mesh's World matrix and replay
+the indexed draw. All routes can pass per-draw Lua values through
+`set_postprocess_data` and `postprocess_data`. See [the capture table](#statecapture_meshmode--hresult)
+for the supported game meshes.
 
 ### `state:render_pass()` → string or nil
 
@@ -815,7 +834,10 @@ API 10, inside `object:on_geometry`. Returns `"main"`, `"radial"`,
 `"unknown"` when the call falls outside a recognized pass.
 Use it to select a pass even when several passes draw the same geometry
 into the same render target. Returns nil outside the owning geometry callback.
-Inside `on_postprocess`, returns the source traffic draw's `"unknown"` label.
+The road, lane, shoulder and puzzle routes do not change the global
+classification: their `on_geometry` calls still report `"unknown"`, and every
+main player model keeps `"main"`. Inside `on_postprocess`, every route reports
+the source draw's `"unknown"` label.
 
 ### `state:geometry()` → string, integer or nil
 
@@ -1008,7 +1030,8 @@ touched texture-stage state. Returns 0 on success.
 API 9. Starts background HLSL compilation with entry point `main`.
 Set `options.profile` to `"ps_3_0"`, `"vs_3_0"`, or `"ps_2_0"`.
 Source is limited to 1 MiB. Keep shader definitions in a single source
-file or string. Lua shaders have no `#include` resolver.
+file or string. Lua shaders have no `#include` resolver. Each script can
+retain eight jobs, including ready jobs.
 
 The file form accepts a name in this script's `tw.storage` folder. A
 cached value is copied when the job is submitted, including writes that
@@ -1017,7 +1040,8 @@ opens it. An edit made externally before that open can be picked up. A
 script's `tw.storage` write or removal before the read completes fails
 the request. Submit the source string to compile bytes you already hold.
 A submission can fail immediately if the inputs or job limits prevent
-queueing it. Cancel obsolete jobs when recompiling.
+queueing it. Active compilation has a separate shared limit. Cancel
+obsolete jobs when recompiling.
 
 ### `job:poll()` → status, diagnostics
 
@@ -1119,13 +1143,27 @@ attached to this source draw. Returns `nil` when no value is available.
 API 10, inside `object:on_geometry`, with an `on_postprocess` callback
 registered by the same script on that object. Request `"overlay"` (the
 default) to retain the source mesh for additional draws. Request
-`"replace"` to move the entire draw to the late phase. Both modes reuse
-the source vertex and index buffers. The supported source is the indexed
-main traffic mesh `RenderCommon #4339 / #4368` with an `XYZ | NORMAL | TEX1`
-stream and 16-bit indices.
+`"replace"` to move the source draw to the late phase. Both modes reuse
+the source vertex and index buffers. The host checks the expected vertex
+layout, 16-bit indices and the bounds of non-dynamic D3D9 buffers.
+
+| Source draws | Layout | Capture modes |
+|---|---|---|
+| Main traffic `RenderCommon #4339 / #4368` | `XYZ + NORMAL + TEX1` (32 bytes) | `"overlay"`, `"replace"` |
+| Main player model, ordinary `3D ObjectData` | `XYZ + NORMAL + TEX1` (32 bytes) or `XYZ + NORMAL + TEX3` (48 bytes) | `"overlay"` |
+
+Subscribe to the objects you want to capture. Player-model capture uses
+the exact channel class and the buffers bound for that draw. Procedural
+subclasses such as `Tune_Thruster` can rewrite their buffers during the
+frame, so they are excluded. This includes the procedural Beatmobile
+hull. The independent exhaust, reflections, radial blur and menu preview
+are outside the player route. Custom geometry and per-draw Lua data are
+available on the other postprocess routes.
 
 `S_OK` accepts the request for the upcoming draw. The host checks the
 actual buffers, compatible scene targets and queue space at submission.
+An unsupported request leaves the original draw in place and retains no
+mesh for that script. `mesh_deferred()` stays false.
 `"replace"` keeps the stock draw when the capture fails, the preceding
 frame missed the late phase, or a script requested draw state or a mask
 on the original draw. If multiple scripts request replacement, the
@@ -1133,6 +1171,21 @@ first eligible script in run order owns it. If the late phase is lost
 after a replacement has already been accepted, the object may be absent
 for that frame. The host logs the missed draw and resumes stock rendering
 until the route reaches a valid late phase again.
+
+### `state:captured_world(out)` → matrix or nil, HRESULT
+
+API 10, inside `object:on_postprocess`, after a successful mesh capture
+for this script. Returns 16 numbers in row-major order (`_11` through
+`_44`), copied from the World matrix at the source indexed draw. Pass an
+optional `number[]` to reuse it. The method writes positions 1 through
+16 and returns that same table with `S_OK`. The values remain usable
+after the callback, including on later frames.
+
+Returns `nil, D3DERR_NOTAVAILABLE` if this script has no captured mesh for
+the draw. A stale state or the wrong callback returns `nil, E_HANDLE`.
+For a delayed replay, pass a saved World to your vertex shader through
+`shader_pair` constants and use the fresh mesh, View and Projection from
+the current draw.
 
 ### `state:mesh_deferred()` → boolean
 
@@ -1149,7 +1202,8 @@ rules of `state:draw_effect`. Use `shader_pair`'s `transforms` option to
 bind the original world, view and projection matrices. Returns
 `D3DERR_NOTAVAILABLE` if this script did not obtain a mesh for this draw.
 The host releases the mesh and attached data when the queue is consumed
-or invalidated, including on device Reset.
+or invalidated, including on device Reset. `captured_world()` returns a
+copy of the matrix that can be saved independently of the mesh.
 
 ### `state:draw_primitive_up(primitive, count, vertices)`
 
