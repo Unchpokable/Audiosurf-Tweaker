@@ -33,6 +33,7 @@ namespace tw::engine::channel_kind
 // Size of a ChannelType record, verified against the binary: A3d_Channel::GetChannelType does
 // operator_new(0x84) and copies 0x21 dwords into it.
 constexpr std::size_t k_type_record_size = 0x84;
+inline constexpr GUID k_channel_caller { 0x9E2350D9, 0xA93D, 0x4CC1, { 0xBC, 0xCE, 0x93, 0x0A, 0x60, 0xAF, 0x14, 0xA4 } };
 
 // "float", "text", "vector", "matrix", "texture", "object", "other", "unknown". For error messages
 // that name both the family a script asked for and the one it got.

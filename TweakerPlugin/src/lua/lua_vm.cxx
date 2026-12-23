@@ -51,11 +51,25 @@ constexpr const char* k_export_names[] = {
 const entry_point k_entry_points[] = {
     TW_LUA_ENTRY(tw_dx_access),
     TW_LUA_ENTRY(tw_dx_object_access),
+    TW_LUA_ENTRY(tw_dx_geometry_access),
     TW_LUA_ENTRY(tw_dx_on_draw),
     TW_LUA_ENTRY(tw_dx_listening),
     TW_LUA_ENTRY(tw_dx_begin),
     TW_LUA_ENTRY(tw_dx_end),
     TW_LUA_ENTRY(tw_dx_finish_draw),
+    TW_LUA_ENTRY(tw_dx_render_pass),
+    TW_LUA_ENTRY(tw_dx_geometry),
+    TW_LUA_ENTRY(tw_dx_texture_stage),
+    TW_LUA_ENTRY(tw_dx_target_create),
+    TW_LUA_ENTRY(tw_dx_target_release),
+    TW_LUA_ENTRY(tw_dx_target_info),
+    TW_LUA_ENTRY(tw_dx_capture_mask),
+    TW_LUA_ENTRY(tw_dx_mask_info),
+    TW_LUA_ENTRY(tw_dx_target_begin),
+    TW_LUA_ENTRY(tw_dx_target_end),
+    TW_LUA_ENTRY(tw_dx_target_clear),
+    TW_LUA_ENTRY(tw_dx_bind_texture),
+    TW_LUA_ENTRY(tw_dx_draw_fullscreen),
     TW_LUA_ENTRY(tw_dx_render_state),
     TW_LUA_ENTRY(tw_dx_sampler_state),
     TW_LUA_ENTRY(tw_dx_max_anisotropy),
@@ -65,8 +79,13 @@ const entry_point k_entry_points[] = {
     TW_LUA_ENTRY(tw_dx_shader_discard),
     TW_LUA_ENTRY(tw_dx_shader),
     TW_LUA_ENTRY(tw_dx_shader_constants),
+    TW_LUA_ENTRY(tw_dx_shader_pair),
     TW_LUA_ENTRY(tw_dx_diffuse),
     TW_LUA_ENTRY(tw_dx_draw_up),
+    TW_LUA_ENTRY(tw_dx_draw_effect),
+    TW_LUA_ENTRY(tw_dx_capture_mesh),
+    TW_LUA_ENTRY(tw_dx_mesh_deferred),
+    TW_LUA_ENTRY(tw_dx_draw_captured),
 
     // api_core
     TW_LUA_ENTRY(tw_script_enter),
@@ -197,6 +216,14 @@ bool run_prelude(lua_State* lua) noexcept
         lua_setfield(lua, -2, entry.name);
     }
     lua_setfield(lua, shared, "ptrs");
+
+    // These accept or return a Lua value on the stack, which cannot cross the numeric FFI ABI.
+    lua_pushcfunction(lua, tw::lua::api::dx_set_postprocess_data);
+    lua_setfield(lua, shared, "dx_set_postprocess_data");
+    lua_pushcfunction(lua, tw::lua::api::dx_postprocess_data);
+    lua_setfield(lua, shared, "dx_postprocess_data");
+    lua_pushcfunction(lua, tw::lua::api::dx_captured_world);
+    lua_setfield(lua, shared, "dx_captured_world");
 
     for(const tw::lua::prelude::section& section : tw::lua::prelude::sections()) {
         if(luaL_loadbuffer(lua, section.source.data(), section.source.size(), section.chunk_name) != 0) {

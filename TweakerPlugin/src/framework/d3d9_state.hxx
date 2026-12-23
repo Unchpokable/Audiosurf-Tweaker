@@ -79,6 +79,8 @@ public:
     void stream_source(UINT stream, IDirect3DVertexBuffer9* buffer, UINT offset, UINT stride) noexcept;
     void indices(IDirect3DIndexBuffer9* buffer) noexcept;
     void viewport(const D3DVIEWPORT9& viewport) noexcept;
+    // Record the viewport before an operation such as SetRenderTarget changes it implicitly.
+    void save_viewport() noexcept;
 
     // Saves the vertex *declaration* and not the FVF, then calls SetFVF. Those are the same state
     // seen from two sides: SetFVF builds an implicit declaration and installs it, so a device the
@@ -170,6 +172,7 @@ private:
     // here.
     void bind_object(kind entry_kind, DWORD index, IUnknown* current, IUnknown* wanted) noexcept;
     void constants(kind entry_kind, UINT first_register, std::span<const float> values) noexcept;
+    bool save_viewport_if_changed(const D3DVIEWPORT9* wanted) noexcept;
 
     IDirect3DDevice9* m_device;
     std::size_t m_count;

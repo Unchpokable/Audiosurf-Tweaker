@@ -208,4 +208,25 @@ const char* name_of(A3d_Channel* channel) noexcept
     const auto get = reinterpret_cast<symbols::channel_name_fn>(symbols::groups().channel_name);
     return get(channel, nullptr);
 }
+
+const char* address_of(A3d_Channel* channel, int& index) noexcept
+{
+    const auto& api = symbols::groups();
+    if(channel == nullptr || api.channel_group == nullptr || api.channel_index == nullptr) {
+        return nullptr;
+    }
+
+    const auto get_group = reinterpret_cast<symbols::channel_group_fn>(api.channel_group);
+    const auto get_index = reinterpret_cast<symbols::channel_index_fn>(api.channel_index);
+    auto* const group = get_group(channel, nullptr);
+    const int slot = get_index(channel, nullptr);
+    if(find_channel_at(group, slot) != channel) {
+        return nullptr;
+    }
+
+    const auto get_file = reinterpret_cast<symbols::group_name_fn>(api.get_group_file_name);
+    const char* const file = get_file(group, nullptr);
+    index = slot;
+    return file != nullptr && file[0] != '\0' ? file : nullptr;
+}
 } // namespace tw::engine::channels
