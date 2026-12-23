@@ -1938,3 +1938,306 @@ ObjectData через IDA 9.3 MCP. SHA-256 DLL `21A8923D-B908-4104-AE88-B6718D8A
 фазами. Повторный draw должен явно привязать захваченный VB/IB под
 восстанавливаемым состоянием. Содержимое буферов между фазами трасса
 не считывала, успешность фактического повторного draw ещё не проверена.
+
+### 11.12. Маршруты дороги, разметки, бортов и плиток
+
+Проверено 2026-12-23 через CgrPy по `Audiosurf_Steam` (кеш проекта, 157
+групп, 0 ошибок разбора) и IDA Pro 9.3 MCP для временной копии
+`TuneWall.dll`. Все индексы ниже — каналы `Render/Render_IndustrialTunnel.cgr`
+(`3CA58A79-2386-414A-8063-E3AACD20DAA6`), если не указана другая группа.
+Типы: `ChannelCaller` — `9E2350D9-A93D-4CC1-BCCE-930A60AF14A4`, `If` —
+`83783433-179C-4997-A4A5-C6F820CBFDB6`, `3D Object` —
+`10C20C0A-7A55-4084-8676-95E5699BCEC2`, `Surface` —
+`3237CF29-DB73-47D8-B4B9-A6CE2E1E60F1`, `Tune_Wall` —
+`8E29E1D5-9B4F-4A55-B72D-29ED84E05FE2`, `ChannelSwitch` —
+`B6225961-01DA-463D-B5F7-3AD6541F5BD8`, `3D ObjectData` —
+`21A8923D-B908-4104-AE88-B6718D8A8678`.
+
+#### Дорога
+
+```
+#523 Do_RenderRoad
+  → #6240 If (XX_WindowState::RoadVisible?)
+    → #144 Do_RenderRoadSurface → #184 → #158 Lvl7_ExtruderRoadSurface
+      → #216 Do_CalculateCirclePoints / #7477 ZZRoadSurfaceWhite
+        → #7485 Surface → #2073 ChannelSwitch (StartGroup::Detail)
+          → case 0 #2071 Tune_Wall (400 строк), case 1 #2132 Tune_Wall (1500),
+            case 2 #181 RoadSurface (2300)
+```
+
+`#7477` — `3D Object`, `#7485 Surface` с `SUTR=1`, `SUSB/SUDB=5/6`,
+`ZBUF=0`, `ZBWR=1`, `ZBI2=0`; материал `#7480`, текстура `#5674
+WhiteSquare64.jpg`. `#523` имеет только родителей `#905` (rp31) и `#7357`
+(rp9), а `#144` — только `#6240` внутри `#523`. Новый маркер захвата —
+`#144` (`road_surface_scope`), назначение — выход `#523` (общий с трафиком
+dest; диспетчер сначала выполняет очередь дороги, затем очередь трафика).
+`k_world_stage_exclusions` исключает трафик, отражение,
+radial, player reflection и bloom.
+
+Дубликат `#7516 ZZRoadSurfaceWhite` (тот же `#2073/#181`) принадлежит
+`#7506 Do_RenderSolidRoad` и рисуется только в bloom pre-pass Normal
+(`#1600 → … → #7562 → #7506`), поэтому в область не входит. Единственный
+достижимый прямой вызов `Tune_Wall` без `3D Object` — `#5067
+RoadCliffExtended`: цепочка `#108 Do_RenderRoadclif → … → #7367 OneTime →
+#5067` (и та же в bloom); `OneTime` однократно вызывает child и выставляет
+байт `+0x7C` (разбор `8BB8F3A3-…dll`, RVA `0x10D0`), поэтому это не
+per-frame draw, а object-hook его не видит. `#5067` также входит в
+поверхности `#5070` и других cliff-объектов; `object3d_ch` не покрывает
+прямой вызов, и в маршруты он не включён.
+
+#### Разметка и борта
+
+`#1027 Do_LaneLines` вызывается из `#905` (шаг 20) и `#7357` (шаг 4).
+Порядок: `#1240 IT_LaneLine1 → #7486 IT_LaneLineLeft → [#1353 IT_LaneLine3
+при SpecialPurpose::NumLanes==4] → #1191 IT_LaneLine3 → #1036 IT_LaneLine4`.
+Все пять — `3D Object`; геометрия — Tune_Wall через switches:
+
+| Объект | Surface | Флаги | Switch → LOD (0/1/2) |
+|---|---:|---|---|
+| `#1240` | `#1280` | SUTR 0, 5/6, ZBUF 0, ZBWR 1 | `#2098` → `#2097` / `#1252` / `#1252` |
+| `#7486` | `#7487` | SUTR 0, 2/2, ZBUF 0, ZBWR 1 | `#2102` → `#2101` / `#5118` / `#5118` |
+| `#1353` | `#1393` | SUTR 1, 5/6, ZBUF 0, ZBWR 1 | `#2106` → `#2105` / `#1365` / `#1365` |
+| `#1191` | `#1231` | SUTR 1, 5/6, ZBUF 0, ZBWR 1 | `#2110` → `#2109` / `#1203` / `#1203` |
+| `#1036` | `#1081` | SUTR 0, 5/6, ZBUF 0, ZBWR 1 | `#2114` → `#2113` / `#1049` / `#1049` |
+
+Область захвата и назначение — сам `#1027` (выход в `#905`/`#7357` даёт
+`world`). Все поверхности запрашивают Z-тест и запись; `#1191/#1353`
+рисуются в transparent-проходе (`SUTR=1`).
+
+Борта: `#967 Do_ShoulderLines → #6239 If RoadVisible → #969 → #524 →
+#6405 WhiteSkin → #5693 Do_WhiteSkinBorder → #5713 SolidPipe_Rail,
+#6423 SolidPipe`. Port2 объектов — `ChannelSwitch` по
+`StartGroup::WhiteBackground?` (`#6383`: `#6377/#5714`; `#6977`:
+`#6976/#6424`), все поверхности opaque (`SUTR=0`, 2/2 неактивен),
+`ZBUF=0, ZBWR=1` (у `#5714/#6424` `ZBI2=-0.0`), материал `#5728`, текстуры
+`#6387/#6390`. Геометрия: `#7385` для `#5713` → при Detail 0/1/2
+`#5711/#5708/#5734`, при `MinimalDetail?` — `#7436` (200 строк, RowSize 2);
+`#7421` для `#6423` → `#6421/#6418/#6445` или `#7420`. Область и
+назначение — `#967`. В Normal выход `#967` (шаг 23) находится до трафика,
+отражения и дороги; в Minimalist (шаг 10) — после дороги и до игрока.
+Глубина в точке поэтому различается пресетами.
+
+`#4400 Do_RenderRoadSupports` — `ChannelCaller` с 0 детей; вызывается
+только из `#905` (шаг 12). В Minimalist отсутствует. Draw нет.
+
+В `#905` последний Z-clear перед `#1027/#967/#523` — шаг 15 (`#6642`);
+следующий — шаг 48 (`#2142`, два Z clear внутри bloom). В `#7357` Z-clear
+только на стартовом `#0 ClearScreen` и в опциональной ветке зеркал Freeride
+в конце. Внутри `#1027/#967/#523/#144` Z clear нет.
+
+#### Плитки и transition blocks
+
+`#1920 Do_RenderPuzzleBlocks` вызывается безусловно из `#905` (после
+`#6972`, шаг 37/49) и `#7357` (шаг 13/21); других родителей нет. Внутри:
+`#520 → RenderCommon #2 → #5975 If (NotFlashVideo? && !Freeride?) →
+TransparentTiles?:=1 → #1612 → #155 → #437 If ShowPuzzle? → #1322 →
+#6107/#6111/#6108/#6115`, four batch objects in call order:
+
+- `#3573 TileIcon_TuneForest1 → #3600 Surface → #3691 Tune_Forest` (block 0);
+- `#3692 TileIcon_TuneForest3 → #3802 → #3905` (6/8);
+- `#3970 TileIcon_TuneForest2 → #3973 → #4076` (12/16);
+- `#4141 TileIcon_TuneForest4 → #4144 → #4247` (18/24).
+
+Каждая поверхность: `SUTR=1`, `SUSB/SUDB=5/6`, `ZBUF=0`, `ZBWR=1`,
+`ZBI2=-0.0`, материал с белым emissive, общая текстура `PuzzleGridTexture`
+(`#5453`); цвет вершинный (`FetchColorByID_NoParameter`). `Tune_Forest`:
+`VRCO=0x40`, `VRFL=0x142` (`XYZ | DIFFUSE | TEX1`, без `NORMAL`),
+`POCO=0x60` (96 `uint16`), `POTY=4`, stride 24, 16 спрайтов; `UpdateBuffer`
+сортирует спрайты и пишет VB через `D3DLOCK_DISCARD`. LOD-веток Detail в
+поддереве плиток нет; четыре полосы меняют только base block ID. Normal
+bloom pre-pass (`#1636 → #3527/#1637`) рисует те же четыре объекта и
+`#3528` transition blocks вне `#1920`; область маршрута `#1920` их
+исключает.
+
+Внутри `#1920` также `#1923 → RenderCommon #3528 → #4369 Do_TrafficLight
+(Point Light) → #177 ForLoop по TB_Alive? → #2608 zzTransitionBlockOutline →
+#2609 Surface (opaque, ZBUF=0, ZBWR=1) → #4368 TransitionBlock_Objectdata`
+(100 верт./120 треуг., `0x112`, INDEX16). `#182 zzTransitionBlock` под
+orphan `#2607`, `#1183 Collectible_OnTransitionBlock` в недостижимой
+`#1153`, `#4366` без родителей. `#2143 Do_RenderTileNumbers → #2144 →
+#4519` — пустой `ChannelCaller` (один placeholder link); `#4521 TileNumbers`
+(`3DTextFromTexture`) без родителей, то есть в текущем графе номеров нет.
+
+Предупреждение о дубликатах: `#520` и `#1923` — import-заглушки с внешними
+именами; `RenderCommon` содержит `Do_RenderPuzzleBlocks` `#2` (wrapper над
+`#155`) и `Do_RenderTransitionBlocks` `#3528` (wrapper над `#177`). CgrPy
+`Project.imports`/`render callers` выбирают первый по имени (`#155`, `#177`),
+но wrapper/parent-структура и `CHIT=1` на `#2/#3528` (0 у `#155/#177`;
+проектно 1258 дубликатов имеют ровно одного кандидата с `CHIT=1`) указывают
+на `#2/#3528`. Семантика `CHIT` в журналах не декодирована, поэтому это
+статический вывод, а не native-трасса. Маркер маршрута стоит на `#1920` и
+не зависит от разрешения пары: обе ветки входят в него.
+
+#### Машина игрока — общий маршрут (все модели)
+
+`RenderCommon #1 Do_RenderPlayer` (`#484 → #273 → #2967 + #5675 → #5973 →
+#5882 → PlayerCar #154 → #3/#188 → выбранный entry`) — единственная входная
+точка всех основных моделей; поэтому маршрут один, без отдельного маркера
+модели. Захват — `world | player_scope`, обязательный маркер — `player_scope`
+(он же назначение), исключения — `k_world_stage_exclusions` (traffic,
+traffic_reflection, radial, player_reflection, bloom). Назначение — выход
+`RenderCommon #1`: после всей модели и до `#4759 Do_Thrusters`,
+`#6972 CopyPasteBuffer`, `#1920`, `#2143`. После `#1`: Normal — `#4759`,
+`#6972`, `#1920`, …; Minimalist — `#4759`, `#1920`, `#2063`, `#6970`,
+`#4486`, `#6972`, …. Выход `#4759` — после прозрачной тяги, поэтому
+отвергнут. `meshes` для моделей пуст: 14 PVT-достижимых — `0x312`/48 или
+`Tune_Thruster`, у Skinny и Portal Mode `0x112`, но live-трассы VB/IB и
+записей нет. Все 16 ветвей `PlayerCarType`, Portal Mode, `isMechMode`,
+`useClone?`, прозрачные панели и отражение/radial/меню — в §11.13.
+
+#### Буферы, устройство, что остаётся live
+
+- `Tune_Wall` и `Tune_Forest` — процедурные наследники
+  `Aco_DX8_ObjectDataChannel`; их `CallChannel`/`UpdateBuffer` перестраивают
+  геометрию. IDA (временная копия `TuneWall.dll`, SHA-256
+  `431C6A3FB48B05460FC81E407E05100A9E38E287FBF4C88A99E0DB0FAA0A79AD`):
+  `Aco_Tune_Wall::CallChannel` RVA `0x3120` вызывает `UpdateBuffer` RVA
+  `0x32F0` (слот `[78]`/`+0x138`), `InitializeBaseClassBuffers` `0x2320`
+  (слот `[79]`/`+0x13c`) и базовый `StreamVertexData` через слот `[22]`
+  (`+0x58`); `UpdateBuffer` строит массивы из child-портов. Исходная база
+  IDA не изменялась. Поэтому `k_traffic_meshes` остаётся единственной
+  allowlist-парой; новые маршруты используют `meshes = {}`.
+- Живые RT/depth/viewport для дороги, разметки, бортов, плиток и выхода
+  `RenderCommon #1` не снимались. Из §11.10: трафик, отражение, дорога и
+  pre-HUD в одном прогоне имели RT `0x1c6d9320` (`A8R8G8B8`), depth
+  `0x1c6d91e0` (`D24S8`), `2560×1369`, viewport `0,0 2560×1369`, без MSAA;
+  §11.4/11.5: main/radial/reflection игрока — те же указатели RT/depth.
+  Для новых маршрутов это ожидание; `queue_postprocess`/`dispatch_postprocess`
+  сверяют RT, depth, viewport и `MinZ/MaxZ` в рантайме и отбрасывают очередь
+  при несовпадении.
+- Статически поверхности дороги/разметки/бортов/плиток запрашивают Z-тест и
+  Z-запись (`ZBUF=0, ZBWR=1` из §11.4), и между их draw и точкой возврата нет
+  Z clear/смены RT. До подтверждения live-пробой это не доказывает ни
+  содержимое Z, ни прохождение Z-теста на реальных перекрытиях.
+- Открытые пункты: live-подтверждение импортов `#1920` (`#2/#3528`),
+  фактических draw/FVF/строк, видимости и перекрытий; Normal bloom on/off и
+  Z clear `#2142`; 4 полосы; `WhiteBackground?`; Minimalist; отражения и
+  меню; Reset/Alt-Tab/fullscreen/смена пресета/перезапуск заезда.
+
+Команды воспроизведения (CgrPy):
+
+```text
+query dec Render_IndustrialTunnel 523 --depth 8
+query dec Render_IndustrialTunnel 144 --depth 4
+query dec Render_IndustrialTunnel 6240 --depth 2
+query parents Render_IndustrialTunnel 523 144 6240 1027 967 1920
+query dec Render_IndustrialTunnel 1027 --depth 5
+query dec Render_IndustrialTunnel 967 --depth 7
+query dec Render_IndustrialTunnel 2073 --depth 2
+query dec Render_IndustrialTunnel 5705 6416 7385 7421 --depth 2
+query dec Render_IndustrialTunnel 1920 --depth 3
+query dec RenderCommon 2 155 1322 --depth 3
+query dec RenderCommon 3528 177 --depth 3
+query dec RenderCommon 4519 4521 --depth 2
+query dec RenderCommon 1 --depth 6
+query dec PlayerCar 154 202 198 --depth 2
+query dec PlayerCar_EraserElite 74 172 176 --depth 2
+render chain Render_IndustrialTunnel 7477
+```
+
+Полная матрица покрытия, записи маршрутов, проба и сценарий игрового
+теста — [lua-d3d-postprocess-routes.md](lua-d3d-postprocess-routes.md).
+
+### 11.13. Все 16 ветвей `PlayerCar` и Portal Mode
+
+Перепроверено 2026-12-23 через CgrPy обходом всех 16 entry-импортов
+`PlayerCar #3` (и `PlayerCar_Sword::Do_RenderPG #397`) по всей достижимой
+графовой ветке, с разбором Surface-флагов, `Mesh.from_channel` и типов
+геометрии. Полная таблица с объектами, поверхностями, FVF и прозрачностью —
+[lua-d3d-postprocess-routes.md §2.3](lua-d3d-postprocess-routes.md#23-машина-игрока--все-модели);
+здесь — сводка для маршрута.
+
+`PlayerCar #154 Do_Render` выбирает ветку через `#184 → #3/#188`:
+`#188(SpecialPurpose::isMechMode)`: при 0 — `#195 → #135(StartGroup::PlayerVehicleType)`,
+при 1 — `#203 → #169` = **2 (Beatmobile)**. Значения `#135` по PVT
+(0–18): `9,13,7,4,12,5,0,0,2,11,8,14,15,0,13,5,10,6,0`; отсюда PVT→PCT:
+0→9, 1→13, 2→7, 3→4, 4→12, 5→5, 6→0, 7→0, 8→2, 9→11, 10→8, 11→14,
+12→15, 13→0, 14→13, 15→5, 16→10, 17→6, 18→0. (В
+`reversing-journal-gameplay.md` для PVT0 указана Rocket2; граф даёт PCT9 →
+`PlayerCar_Sword3`; расхождение журнала, не маршрута.) `PortalMode?` в `#154`
+вызывает `PlayerCar_Sword::Do_RenderPG #397` вместо switch;
+`Freeride? && FreerideType==1` пропускает `#154`; `useClone?` повторно рисует
+Boomer/Boomer2/Beatmobile и их встроенные `Tune_Thruster`-объекты.
+
+Сводка по веткам (числа — уникальные достижимые каналы; объекты/поверхности):
+
+| PCT | entry | PVT | Obj/Surf | геометрия | прозр. | главный объект |
+|---:|---|---|---:|---|---:|---|
+| 0 | `PlayerCar_Rocket2::Do_Render #433` | 6,7,13,18 | 13/15 | 15 OD `0x312` | 0 | `#1 Rocket2_StaticFront` |
+| 1 | `PlayerCar_Skinny::Do_Render #74` | — | 4/4 | 4 OD `0x112` | 0 | `#1 Cockpit`; PVT не выбирает PCT1 |
+| 2 | `RenderCommon::Do_RenderBeatmobile #2870` | 8, mech | 9/9 | 16 Tune_Thruster | 7 | `#4724 PlayerTubeCar1`, `#5101 CloneCar_DynamicTube` + 7 ThrusterObjectInner |
+| 3 | `RenderCommon::Do_RenderPlayerSlug` | — | 0 | нет канала | — | мёртвая ветка |
+| 4 | `PlayerCar_Ovol::Do_Render #74` | 3 | 9/36 | 36 OD `0x312` | 0 | `#473 Ovol` |
+| 5 | `PlayerCar_Sword::Do_Render #74` | 5,15 | 10/26 | 26 OD `0x312` | 0 | `#285 Sword` |
+| 6 | `PlayerCar_Rocket::Do_Render #74` | 17 | 13/30 | 30 OD `0x312` | 0 | `#40 RocketCar` |
+| 7 | `PlayerCar_DragWarp::Do_Render #74` | 2 | 11/13 | 13 OD `0x312` | 0 | `#314 DragWarp` |
+| 8 | `PlayerCar_Sword2::Do_Render #357` | 10 | 10/13 | 13 OD `0x312` | 0 | `#281 sword2` |
+| 9 | `PlayerCar_Sword3::Do_Render #357` | 0 | 10/13 | 13 OD `0x312` | 0 | `#62 Sword3` |
+| 10 | `PlayerCar_Ovol2::Do_Render #76` | 16 | 9/18 | 18 OD `0x312` | 0 | `#473 Ovol2` |
+| 11 | `PlayerCar_Boomer::Do_Render #74` | 9 | 17/29 | 22 OD `0x312` + 14 Tune_Thruster | 21 | `#41 Cockpit` + 7 ThrusterObjectInner |
+| 12 | `PlayerCar_Vegas::Do_Render #338` | 4 | 10/11 | 11 OD `0x312` | 0 | `#1 VegasCar` |
+| 13 | `PlayerCar_Boomer2::Do_Render #386` | 1,14 | 18/20 | 13 OD `0x312` + 14 Tune_Thruster | 15 | `#1 Boomer2` + 7 ThrusterObjectInner |
+| 14 | `PlayerCar_RocketPro::Do_Render #433` | 11 | 16/21 | 21 OD `0x312` | 0 | `#537 MonoProCockpit` |
+| 15 | `PlayerCar_EraserElite::Do_Render #74` | 12 | 11/16 | 16 OD `0x312` | 0 | `#81 EraserEliteCar` |
+| — | `PlayerCar_Sword::Do_RenderPG #397` (Portal) | любой PortalMode | 3/31 | 31 OD `0x112` | 0 | `#357 PortalGun.3ds`, `#566 PortalGun_2_Open.3ds`, `#616 SurferBoard.3ds` |
+
+Итого в `#154`: 170 вхождений `3D Object` (156 уникальных: общие 7
+`Tune_Thruster` у Boomer/Boomer2/Beatmobile), 274 вхождения `Surface`
+(253 уникальных), 43 вхождения/23 уникальных прозрачных Surface; Portal
+добавляет 3 объекта/31 поверхность. Текущая перепроверка не воспроизводит
+цифры «291 Surface / 29 прозрачных» из §5.3 — там, вероятно, иной способ
+счёта вариантов switch-поверхностей; числа выше получены одним обходом по
+entry.
+
+Типы геометрии и совместимость с `capture_mesh`:
+
+- 14 PVT-достижимых моделей — `3D ObjectData` `VRFL=0x312`
+  (`XYZ | NORMAL | TEX3`, stride 48), `POTY=4`, INDEX16; исключение —
+  Beatmobile, где оба корпусных объекта (`#4724`, `#5101`) и 7 внутренних
+  тяг — процедурный `Tune_Thruster` (`#520/#676`, RVA CallChannel `0x1de0`
+  вызывает `UpdateBuffer`/`InitializeBaseClassBuffers`/базовый
+  `StreamVertexData`; `TuneThruster.dll` импортирует
+  `Aco_DX8_ObjectDataChannel`), плюс Boomer/Boomer2 с такими же 7 общими
+  тягами.
+- Прозрачные поверхности (`SUTR=1`): Boomer — 14 аддитивных панелей корпуса
+  (плюс общая Surface#25 тяг на 7 объектах =21 вхождение), Boomer2 — 8 +7
+  =15, Beatmobile — 7 (только тяги). Остальные модели opaque.
+- `POTY=4` у всех `3D ObjectData`; фактический indexed draw `Tune_Thruster`
+  и прохождение `on_postprocess` через общий `wrap_stream` для всех моделей
+  остаются live-проверяемыми (для `Tune_Thruster` `CallChannel` вызывает
+  слот `[22]`/base `StreamVertexData` — тот же путь хука, что у Tune_Wall).
+- `capture_mesh`/`replace` не заявляются: `0x312`/48 и Tune_Thruster не
+  соответствуют `0x112`/32; у Skinny (4 объекта) и Portal (3 объекта)
+  `0x112` совпадает, но VB/IB, usage/содержимое и replay не проверялись.
+  `meshes` пуст.
+
+Исключения и границы:
+
+- Отражение (`PlayerCar #5`) и radial (`PlayerCar #1`) для всех 16 PCT —
+  отдельные switch-entries (`Do_RenderReflection*`,
+  `Do_RenderForRadialBlur*`); они вне `RenderCommon #1`, поэтому
+  `player_scope` не входит и маршрут не выбирается.
+- Меню `VehicleSelector_RenderVehicle` импортирует те же `Do_Render`
+  (Boomer/Boomer2 — `Do_RenderSolo`), но без `RenderCommon #1`/world scope;
+  маршрут не активируется.
+- Bloom `#3446 Do_RenderPlayerCarBlack` рисует `TuneCar_Shadow #3088`, не
+  модели `PlayerCar_*`; внешняя тяга `#4759` (`TuneThruster::Do`) — после
+  выхода `#1`, не входит; встроенная тяга Boomer/Boomer2/Beatmobile — внутри
+  `#74`/`#2870` и входит.
+- Дублирование `#0 → #188` и `#154`: порты/связи проверены; `#135` — switch
+  по `StartGroup::PlayerVehicleType`, `#203` — значение 2; `#3/#5/#1`
+  содержат по 16 случаев. `PCT1` не выбран ни одним PVT, `PCT3` — dead.
+- Live-проверка: выбор каждой модели, фактические draw/RT/depth/очереди,
+  прозрачные панели, клоны, Portal Mode, Skinny (если достижима отладкой),
+  отражение/radial/menu и Reset/Alt-Tab/fullscreen/перезапуск заезда.
+
+Команды: `query dec PlayerCar 154 --depth 4`, `query dec PlayerCar 188 135 --depth 2`,
+`query value PlayerCar 127 131 128 129 130 136 124 169 126 134 173 171 132 172 137 133 125 195 203 194`,
+`query dec PlayerCar_Sword 397 --depth 3`, `query dec RenderCommon 2870 --depth 4`,
+`query dec TuneThruster 520 676 25 --depth 2`,
+`query dec PlayerCar 3 5 1 --depth 2`, Python-скрипт обхода веток
+(`Temp/routes-research/enumerate_playercars.py`, локальный рабочий материал;
+результат в `playercars.json`). CgrPy `query dec PlayerCar_Sword 397` и т.п.
+использовались вместе с `Mesh.from_channel` для `VRFL`, `VRCO`, `POCO`,
+`POTY`; `symbols TuneThruster.dll` / `disasm` — для проверки наследника
+ObjectData и вызова base `StreamVertexData`.
