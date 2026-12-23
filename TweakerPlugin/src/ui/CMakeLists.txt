@@ -16,6 +16,7 @@ add_library(tweaker_ui STATIC
     gpu_texture.cxx
     texture_cache.cxx
     image/svg.cxx
+    backdrop.cxx
     kit/anim.cxx
     kit/interact.cxx
     kit/paint.cxx

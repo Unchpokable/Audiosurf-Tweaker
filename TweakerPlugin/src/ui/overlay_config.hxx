@@ -52,6 +52,12 @@ void set_pins_side(side value);
 [[nodiscard]] bool offline_pin() noexcept;
 void set_offline_pin(bool value);
 
+// Whether window chrome may use the backdrop/glass pass. On by default; off falls back to the
+// solid surface everywhere and skips the capture. Persisted so a machine that dislikes the cost
+// keeps its choice across sessions.
+[[nodiscard]] bool effects_enabled() noexcept;
+void set_effects_enabled(bool value);
+
 [[nodiscard]] const std::string& theme_overrides() noexcept;
 void set_theme_overrides(std::string text);
 

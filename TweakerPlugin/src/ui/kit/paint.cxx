@@ -1,6 +1,7 @@
 // No TweakerPlugin PCH here - part of tweaker_ui, shared with smoke_test (same as ui/widgets/).
 #include "ui/kit/paint.hxx"
 
+#include "ui/backdrop.hxx"
 #include "ui/theme.hxx"
 
 #include <cmath>
@@ -266,7 +267,7 @@ void pill(ImDrawList* draw, const ImVec2& min, const char* text, const ImVec4& t
     draw_pill(draw, min, text, ground, tint);
 }
 
-ImRect window_begin(const char* name, const char* title, bool closable)
+ImRect window_begin(const char* name, const char* title, bool closable, bool glass)
 {
     constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove
                                        | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings
@@ -287,7 +288,12 @@ ImRect window_begin(const char* name, const char* title, bool closable)
     const ImVec2 max { min.x + size.x, min.y + size.y };
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(min, max, to_u32(theme::surface), theme::radius::window);
+    ImVec4 glass_tint = theme::surface;
+    glass_tint.w = theme::material::window_alpha;
+    const backdrop::style material { theme::material::window_blur_px, glass_tint, theme::radius::window, false };
+    if(!glass || !backdrop::add(draw, ImRect { min, max }, material, ImGui::GetStyle().Alpha)) {
+        draw->AddRectFilled(min, max, to_u32(theme::surface), theme::radius::window);
+    }
     draw->AddRect(min, max, to_u32(theme::border_window), theme::radius::window);
 
     const ImRect bar { min, ImVec2 { max.x, min.y + theme::space::title_h } };

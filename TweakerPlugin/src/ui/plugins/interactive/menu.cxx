@@ -11,6 +11,7 @@
 
 #include "ui/plugins/interactive/menu.hxx"
 
+#include "ui/backdrop.hxx"
 #include "ui/kit/anim.hxx"
 #include "ui/kit/interact.hxx"
 #include "ui/kit/paint.hxx"
@@ -215,6 +216,7 @@ segmented g_feed_side { "menu_feed_side" };
 segmented g_pins_side { "menu_pins_side" };
 button g_theme_reset_btn { "menu_theme_reset", { 100.f, 28.f } };
 toggle g_offline_pin_toggle { "menu_offline_pin" };
+toggle g_glass_toggle { "menu_glass_effects" };
 
 constexpr std::string_view k_builtin_labels[] = { "Skins", "Tweaks", "Player", "Settings" };
 
@@ -570,6 +572,16 @@ void draw_settings_tab()
     }
 
     ImGui::Spacing();
+    g_glass_toggle.set_checked(tw::ui::overlay_config::effects_enabled());
+    paint::label_row("Glass window effects", g_glass_toggle.size());
+    g_glass_toggle.update();
+    if(g_glass_toggle.changed()) {
+        tw::ui::overlay_config::set_effects_enabled(g_glass_toggle.checked());
+        tw::ui::backdrop::set_enabled(g_glass_toggle.checked());
+        tw::ui::overlay_config::request_save();
+    }
+
+    ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
 
@@ -687,6 +699,9 @@ void update(const tw::ui::overlay_state::cache& snapshot, const tw::ui::qp::stat
 {
     ensure_widgets_ready();
     apply_dynamic_tabs();
+    // Config is loaded when the ImGui context is first bound, so this also picks up a hand-edited
+    // `effects=off` before the menu has ever been opened.
+    tw::ui::backdrop::set_enabled(tw::ui::overlay_config::effects_enabled());
 
     // Settings edited through this menu are written to disk lazily: every mutation marks the
     // config dirty, and the actual file write happens here, on the first frame where no mouse

@@ -80,6 +80,11 @@ struct scene {
 
     // Every frame, between NewFrame and Render.
     void (*frame)(scene_ctx& ctx);
+
+    // Whether the snapshot runner registers the GL backdrop reference before running this scene.
+    // Off for `glass-disabled`, the solid-fill counterpart of `glass-window`; scenes that never draw
+    // a backdrop-capable window are unaffected either way.
+    bool backdrop = true;
 };
 
 std::span<const scene> all_scenes();

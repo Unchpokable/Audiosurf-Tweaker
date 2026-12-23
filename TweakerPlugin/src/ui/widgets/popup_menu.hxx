@@ -27,7 +27,9 @@ public:
     // Starts fade-out; input is disabled immediately (NoInputs).
     void close();
 
-    // True from open() until fade-out reaches zero (covers closing crossfade).
+    // True from open() until fade-out reaches zero (covers closing crossfade). A popup that was not
+    // begun for a whole frame is treated as orphaned (its host stopped drawing it) and snaps shut,
+    // so it cannot reappear when the menu is reopened later.
     [[nodiscard]] bool opened() const noexcept;
 
     void begin();
@@ -35,6 +37,7 @@ public:
 
 private:
     void start_open();
+    void close_now() const noexcept;
     void retarget_opacity(float target);
     void step_opacity();
     void poll_dismiss();
@@ -47,16 +50,18 @@ private:
     float m_rounding = theme::radius::window;
     ImVec2 m_inner_padding { 8.f, 8.f };
 
-    bool m_want_open = false;
-    bool m_interactive = false;
-    bool m_had_focus = false;
-    int m_skip_dismiss_frames = 0;
+    // Mutated only by the const opened() orphan check; keeping opened() const preserves its public
+    // signature for every caller and old object file.
+    mutable bool m_want_open = false;
+    mutable bool m_interactive = false;
+    mutable bool m_had_focus = false;
+    mutable int m_skip_dismiss_frames = 0;
     // Frames to force the popup above other windows after open(). A reappearing ImGui window does
     // not come to front on its own (NoFocusOnAppearing), so a reopen would otherwise render behind
     // whatever window was clicked to trigger it.
-    int m_bring_to_front_frames = 0;
+    mutable int m_bring_to_front_frames = 0;
 
-    kit::anim::channel m_opacity { theme::motion::transition };
+    mutable kit::anim::channel m_opacity { theme::motion::transition };
 
     ImVec2 m_origin {};
     bool m_anchored = false;
@@ -76,5 +81,6 @@ private:
     bool m_skipped = false;
     bool m_window_begun = false;
     bool m_alpha_pushed = false;
+    int m_last_begin_frame = -1;
 };
 } // namespace tw::ui::widgets

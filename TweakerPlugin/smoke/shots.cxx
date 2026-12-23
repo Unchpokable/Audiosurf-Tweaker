@@ -32,6 +32,7 @@
 // resource.hxx uses std::span/std::expected without including them itself - see main.cxx.
 #include "resource/resource.hxx"
 
+#include "ui/backdrop.hxx"
 #include "ui/fonts.hxx"
 #include "ui/gpu_texture.hxx"
 #include "ui/host_link.hxx"
@@ -48,6 +49,7 @@
 #include "ui/theme.hxx"
 
 #include "fake_host.hxx"
+#include "gl_backdrop.hxx"
 #include "gl_texture.hxx"
 #include "scene.hxx"
 
@@ -297,6 +299,10 @@ int run_scene(const tw::smoke::scene& scene, const fs::path& out_dir)
         return 2;
     }
 
+    // Every scene starts with no backdrop; the GL reference is installed below, once the GL context
+    // exists. `glass-disabled` leaves it uninstalled on purpose.
+    tw::ui::backdrop::set_backend(nullptr);
+
     // The same wiring as the interactive window, minus overlay_config::load(): the stand runs on the
     // defaults, so a smoke_overlay.cfg left over from an interactive session cannot move the menu or
     // recolour the theme between two runs. Without a loaded path, overlay_config::flush() writes nothing.
@@ -320,6 +326,15 @@ int run_scene(const tw::smoke::scene& scene, const fs::path& out_dir)
         return 2;
     }
 
+    // The GL backdrop reference is the stand's D3D9 counterpart: it makes window_begin/popup_menu
+    // insert their backdrop callback instead of the solid fill. `glass-disabled` runs without it.
+    if(scene.backdrop) {
+        tw::smoke::gl_backdrop::install();
+    }
+    else {
+        tw::smoke::gl_backdrop::uninstall();
+    }
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -330,6 +345,7 @@ int run_scene(const tw::smoke::scene& scene, const fs::path& out_dir)
 
     if(!tw::ui::fonts::load(io.Fonts, k_font_px)) {
         std::fprintf(stderr, "%s: fonts::load failed\n", scene.name);
+        tw::smoke::gl_backdrop::uninstall();
         ImGui::DestroyContext();
         destroy_offscreen(api, target);
         destroy_gl_host(host);
@@ -414,6 +430,7 @@ int run_scene(const tw::smoke::scene& scene, const fs::path& out_dir)
         std::fprintf(stderr, "%s: did not finish within %d frames\n", scene.name, k_max_frames);
     }
 
+    tw::smoke::gl_backdrop::uninstall();
     tw::ui::plugins::interactive::menu::shutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui::DestroyContext();

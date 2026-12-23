@@ -3,6 +3,7 @@
 #include "framework/imgui_backend.hxx"
 
 #include "framework/d3d9_state.hxx"
+#include "framework/overlay_glass.hxx"
 
 #include "plugin/diagnostics.hxx"
 #include "plugin/paths.hxx"
@@ -234,12 +235,20 @@ bool initialize(IDirect3DDevice9* device, HWND hwnd)
 
     g_hwnd = hwnd;
     g_initialized = true;
+    // The D3D9 backdrop backend (frosted windows/popups) binds and unbinds with the ImGui backends.
+    // It creates its shaders here, before any frame records a callback; a failure only leaves it
+    // unregistered, so callers keep drawing their solid fill.
+    tw::framework::overlay_glass::initialize(device);
     TW_LOG_INFO("imgui_backend: bound to device={} hwnd={}", static_cast<const void*>(device), static_cast<const void*>(hwnd));
     return true;
 }
 
 void unbind()
 {
+    // Runs while the device is still alive: release the backdrop targets/shaders and unregister the
+    // backend so no callback from a later frame can reach them.
+    tw::framework::overlay_glass::shutdown();
+
     if(!g_initialized) {
         return;
     }
@@ -259,6 +268,9 @@ void unbind()
 
 void shutdown()
 {
+    // Idempotent; unbind() below repeats it through the same path.
+    tw::framework::overlay_glass::shutdown();
+
     if(!g_context_created) {
         return;
     }
@@ -275,6 +287,8 @@ void shutdown()
 void on_lost_device()
 {
     if(g_initialized) {
+        // Backdrop render targets are D3DPOOL_DEFAULT and must be gone before Reset runs.
+        tw::framework::overlay_glass::on_device_lost();
         ImGui_ImplDX9_InvalidateDeviceObjects();
     }
 }
@@ -283,6 +297,7 @@ void on_reset_device()
 {
     if(g_initialized) {
         ImGui_ImplDX9_CreateDeviceObjects();
+        tw::framework::overlay_glass::on_device_reset();
     }
 }
 

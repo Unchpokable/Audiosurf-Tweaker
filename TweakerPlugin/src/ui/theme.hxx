@@ -125,6 +125,17 @@ inline constexpr float window = panel;
 // still legible, plainly not live. A multiplier on the style alpha, so it composes with a page fading.
 inline constexpr float disabled_alpha = 0.4f;
 
+// Backdrop material constants (design, not user-edited color tokens): how much of the surface color
+// a glass fill carries and how far its blur reaches. They live beside the metrics because they are
+// properties of the layout language, not of the saved colour theme.
+namespace material
+{
+inline constexpr float window_alpha = 0.90f;
+inline constexpr float window_blur_px = 20.f;
+inline constexpr float popup_alpha = 0.94f;
+inline constexpr float popup_blur_px = 24.f;
+} // namespace material
+
 // How a value moves from where it is to where it is going. Pure data - ui/kit/anim turns it into a
 // tween - so this header stays free of the animation library.
 enum class easing {

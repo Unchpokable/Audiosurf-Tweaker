@@ -38,7 +38,8 @@
 //    is a stack object; its whole life is one interception.
 //
 // It also covers the three things no state block can: the render target, the depth-stencil surface,
-// and SetSoftwareVertexProcessing.
+// and SetSoftwareVertexProcessing. Viewport and scissor are saved and restored here too, so a pass
+// that switches them does not need a state block beside its scope.
 //
 // **Composition is by nesting, not by sharing.** Whoever draws opens their own scope; a pass called
 // from inside another pass restores to what its caller had set, and the caller then restores to what
@@ -79,6 +80,8 @@ public:
     void stream_source(UINT stream, IDirect3DVertexBuffer9* buffer, UINT offset, UINT stride) noexcept;
     void indices(IDirect3DIndexBuffer9* buffer) noexcept;
     void viewport(const D3DVIEWPORT9& viewport) noexcept;
+    // Saves the current scissor rectangle and sets `rect` on the device.
+    void scissor_rect(const RECT& rect) noexcept;
 
     // Saves the vertex *declaration* and not the FVF, then calls SetFVF. Those are the same state
     // seen from two sides: SetFVF builds an implicit declaration and installs it, so a device the
@@ -98,6 +101,13 @@ public:
     // The three a state block never covered. `render_target`/`depth_stencil` treat "nothing bound"
     // as a value like any other, so a pass that binds an offscreen surface gets the back buffer put
     // back even on a device without a depth buffer.
+    //
+    // Changing either target makes Direct3D reset the viewport to the new surface, and a render
+    // target resets the scissor rectangle as well. Before the first such change the scope therefore
+    // records the viewport and scissor the device had then, even when no `viewport()` or
+    // `scissor_rect()` call was made. Reverse restore puts the targets back first and those recorded
+    // rectangles after them. Once recorded, a `viewport()` or `scissor_rect()` call only writes the
+    // device - there is nothing new to save, and the original is still what restore() ends with.
     void render_target(DWORD index, IDirect3DSurface9* surface) noexcept;
     void depth_stencil(IDirect3DSurface9* surface) noexcept;
     void software_vertex_processing(BOOL enabled) noexcept;
@@ -133,6 +143,7 @@ private:
         stream_source,
         indices,
         viewport,
+        scissor_rect,
         vertex_constants,
         pixel_constants,
         render_target,
@@ -147,7 +158,7 @@ private:
         std::uint8_t index;  // texture stage, sampler, stream or render target index
         std::uint16_t token; // D3DRS_*/D3DTSS_*/D3DSAMP_*/D3DTS_*, or the first shader register
         std::uint16_t count; // shader constant registers
-        std::uint16_t blob;  // byte offset into m_blob for matrices, viewports, constants, stream tuples
+        std::uint16_t blob;  // byte offset into m_blob for matrices, viewports, scissors, constants, stream tuples
 
         union {
             DWORD value;
@@ -171,10 +182,18 @@ private:
     void bind_object(kind entry_kind, DWORD index, IUnknown* current, IUnknown* wanted) noexcept;
     void constants(kind entry_kind, UINT first_register, std::span<const float> values) noexcept;
 
+    // Record the viewport/scissor the device has now, once, before the first render-target or
+    // depth-stencil write (which resets them). False means the value could not be recorded and the
+    // scope is incomplete, so the target write must not happen.
+    bool capture_viewport() noexcept;
+    bool capture_scissor() noexcept;
+
     IDirect3DDevice9* m_device;
     std::size_t m_count;
     std::size_t m_blob_used;
     bool m_complete;
+    bool m_viewport_saved; // original viewport recorded ahead of any target change
+    bool m_scissor_saved;  // original scissor recorded ahead of any target change
 
     // Uninitialised on purpose: only the first m_count entries and the first m_blob_used bytes are
     // ever read, and zeroing 11KB per interception is exactly the kind of cost this file exists to

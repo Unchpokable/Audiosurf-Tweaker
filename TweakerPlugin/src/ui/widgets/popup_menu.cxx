@@ -1,5 +1,6 @@
 #include "ui/widgets/popup_menu.hxx"
 
+#include "ui/backdrop.hxx"
 #include "ui/kit/paint.hxx"
 #include "ui/theme.hxx"
 
@@ -79,6 +80,13 @@ void popup_menu::step_opacity()
 
 bool popup_menu::opened() const noexcept
 {
+    // A host that stops drawing its popup (menu hidden, tab switched, owner removed) does not call
+    // begin() any more, so the old state would otherwise survive until the next time that host is
+    // opened and the popup would suddenly reappear. One missed frame is the whole grace period.
+    if((m_want_open || m_opacity.value() > 0.001f) && m_last_begin_frame >= 0
+        && ImGui::GetFrameCount() - m_last_begin_frame > 1) {
+        close_now();
+    }
     return m_want_open || m_opacity.value() > 0.001f;
 }
 
@@ -102,6 +110,7 @@ void popup_menu::start_open()
 {
     clamp_origin_to_viewport(m_frame_size.x > 1.f ? m_frame_size : ImVec2 { 1.f, 1.f });
 
+    m_last_begin_frame = ImGui::GetFrameCount();
     m_want_open = true;
     m_interactive = true;
     m_had_focus = false;
@@ -127,6 +136,16 @@ void popup_menu::close()
     m_want_open = false;
     m_interactive = false;
     retarget_opacity(0.f);
+}
+
+void popup_menu::close_now() const noexcept
+{
+    m_want_open = false;
+    m_interactive = false;
+    m_had_focus = false;
+    m_skip_dismiss_frames = 0;
+    m_bring_to_front_frames = 0;
+    m_opacity.snap(0.f);
 }
 
 void popup_menu::clamp_origin_to_viewport(ImVec2 frame_size) noexcept
@@ -194,7 +213,12 @@ void popup_menu::paint_chrome(ImVec2 frame_min, ImVec2 frame_max) const
     ImDrawList* draw = ImGui::GetWindowDrawList();
 
     // Body: muted surface (darker than elevated) so button/list_item press/hover accents stay readable.
-    draw->AddRectFilled(frame_min, frame_max, kit::paint::to_u32(theme::surface), rounding);
+    ImVec4 glass_tint = theme::surface;
+    glass_tint.w = theme::material::popup_alpha;
+    const backdrop::style material { theme::material::popup_blur_px, glass_tint, rounding, false };
+    if(!backdrop::add(draw, ImRect { frame_min, frame_max }, material, ImGui::GetStyle().Alpha)) {
+        draw->AddRectFilled(frame_min, frame_max, kit::paint::to_u32(theme::surface), rounding);
+    }
 
     // The frame is the window's own rect, and the window clips to it - the glow lies wholly outside, so
     // it gets a clip of its own, not intersected with the window's.
@@ -289,6 +313,13 @@ void popup_menu::begin()
     ImGui::PopStyleColor(2);
     ImGui::PopStyleVar(3);
     m_window_begun = true;
+    m_last_begin_frame = ImGui::GetFrameCount();
+
+    // A popup_menu is an ordinary root window, not an ImGui popup. Its "above the host" state after
+    // m_bring_to_front_frames has expired is therefore not guaranteed: a click on the host's empty
+    // background can bring the host to the display front while the popup is fading out. Keep the
+    // popup visibly above its host for its whole lifetime.
+    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
 
     if(m_interactive && m_want_open && m_skip_dismiss_frames == 0) {
         if(ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {

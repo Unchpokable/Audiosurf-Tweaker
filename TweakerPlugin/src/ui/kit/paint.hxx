@@ -132,7 +132,9 @@ void pill(ImDrawList* draw, const ImVec2& min, const char* text, const ImVec4& t
 // window has. Position and size come from SetNextWindowPos/Size as usual. ImGui's own background, border
 // and nav highlight are off: a NoBackground window still draws a square border and a nav rect, and both
 // peek out from under the rounded corners. Returns the title bar's rect; end with ImGui::End().
-ImRect window_begin(const char* name, const char* title, bool closable = false);
+// `glass` defaults on: if a backdrop backend is installed the body uses it, otherwise the same call
+// falls back to the solid surface. Pass false to keep the chrome solid regardless (e.g. a benchmark).
+ImRect window_begin(const char* name, const char* title, bool closable = false, bool glass = true);
 
 // A window's close button at the right end of its title bar: where it goes (for kit::interact), and the
 // button drawn there with the pointer `hover_t` of the way onto it.

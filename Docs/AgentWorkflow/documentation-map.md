@@ -53,6 +53,8 @@ KnownBugs — личный блокнот владельца и в эту кар
 - [geometry](../Internal/reversing-journal-geometry.md): ObjectData/меши/OBJ;
 - [render](../Internal/reversing-journal-render.md): сцена, окружение трассы,
   частицы, порядок отрисовки, ограничения скриптового доступа;
+- [track generation](../Internal/reversing-journal-track-generation.md): аудио → FFT →
+  `.ash` → кольца → `TrafficPattern`; формат и жизненный цикл `.ash`, `tagtracker`, `Highway`;
 - [largeaddressaware-audit](../Internal/largeaddressaware-audit.md): что в игре
   сломается от адресов выше 0x7FFFFFFF; аудит всех 254 образов под флаг
   `LARGEADDRESSAWARE`, вердикт и рецепт проверки принудительно высокими адресами.
