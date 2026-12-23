@@ -19,6 +19,7 @@ exact signature of anything, open the reference — never guess a name.
 | reading and writing channels, tables, vectors | `.tweaker/docs/scripting/channels.md` |
 | hooks, intercepting, muting | `.tweaker/docs/scripting/hooks.md` |
 | drawing, layout, sharing the screen | `.tweaker/docs/scripting/drawing.md` |
+| Direct3D callbacks, HLSL materials, mesh capture and postprocessing | `.tweaker/docs/scripting/direct3d.md` |
 | a tab of the script's own in the overlay menu: switches, sliders, choices, buttons | `.tweaker/docs/scripting/menus.md` |
 | the script's own files: settings, records, caches, JSON | `.tweaker/docs/scripting/storage.md` |
 | what is forbidden or absent, budgets, writes | `.tweaker/docs/scripting/limits.md` |

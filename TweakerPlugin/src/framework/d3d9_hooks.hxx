@@ -78,4 +78,26 @@ using draw_intercept_fn = bool (*)(IDirect3DDevice9* device, IDirect3DBaseTextur
 
 void attach_draw_interceptor(draw_intercept_fn fn);
 void detach_draw_interceptor();
+
+using draw_indexed_fn = HRESULT (WINAPI*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+
+struct indexed_draw {
+    D3DPRIMITIVETYPE primitive;
+    INT base_vertex;
+    UINT min_vertex;
+    UINT vertex_count;
+    UINT first_index;
+    UINT primitive_count;
+    draw_indexed_fn original;
+
+    HRESULT replay(IDirect3DDevice9* device) const noexcept
+    {
+        return original(device, primitive, base_vertex, min_vertex, vertex_count, first_index, primitive_count);
+    }
+};
+
+// Around an indexed draw the texture interceptor did not claim. The wrapper must issue the game
+// draw through indexed_draw and restore any device changes before returning its result.
+using indexed_draw_wrapper_fn = HRESULT (*)(IDirect3DDevice9*, const indexed_draw&) noexcept;
+void set_indexed_draw_wrapper(indexed_draw_wrapper_fn wrapper) noexcept;
 } // namespace tw::framework::d3d9

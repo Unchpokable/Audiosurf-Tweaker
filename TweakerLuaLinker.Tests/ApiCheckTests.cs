@@ -75,6 +75,33 @@ namespace TweakerLuaLinker.Tests
             Succeeded(project.Field("api", "7").Link());
         }
 
+        [Test]
+        public void ObjectBlendConstantsUseApiTen()
+        {
+            using var project = new TestProject()
+                .Main("local alpha = tw.dx.constants.BLEND_SRCALPHA")
+                .Field("api", "9")
+                .Field("requires", "[\"direct3d\"]");
+            Single(project.Link(), DiagnosticCodes.NewerThanTarget);
+            Assert.That(project.Field("api", "10").Link().Diagnostics, Is.Empty);
+        }
+
+        [Test]
+        public void GeometryCallbacksUseApiTen()
+        {
+            var api = ApiDescription.Embedded;
+            Assert.That(api.Types["Object3DChannel:on_geometry"].Since, Is.EqualTo(10));
+            Assert.That(api.Types["StateStack:render_pass"].Since, Is.EqualTo(10));
+            Assert.That(api.Types["StateStack:geometry"].Since, Is.EqualTo(10));
+            Assert.That(api.Types["StateStack:texture_stage"].Since, Is.EqualTo(10));
+            using var project = new TestProject()
+                .Main("local subtract = tw.dx.constants.TOP_SUBTRACT")
+                .Field("api", "9")
+                .Field("requires", "[\"direct3d\"]");
+            Single(project.Link(), DiagnosticCodes.NewerThanTarget);
+            Assert.That(project.Field("api", "10").Link().Diagnostics, Is.Empty);
+        }
+
         [TestCase("local f = io.open('x')", "'io'")]
         [TestCase("os.execute('dir')", "'os.execute'")]
         [TestCase("local d = debug", "'debug'")]

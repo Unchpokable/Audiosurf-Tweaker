@@ -712,6 +712,8 @@ The names of the script's files, sorted.
 
 ## Direct3D 9
 
+See [Direct3D 9 scripting](direct3d.md) for callback selection and worked examples.
+
 ### `tw.dx`
 
 Available to approved scripts with `@api 6` or later and `@requires direct3d`.
@@ -756,17 +758,202 @@ pass such as a reflection or a preview can invoke the same object again.
 Object StateStack accepts `FILLMODE` (solid or wireframe) and pixel
 sampler `MINFILTER`, `MAGFILTER`, and `MAXANISOTROPY`. API 8 adds
 `MIPFILTER` for point or linear mip filtering, or 0 to disable mip filtering.
-It validates each
-request and applies it before the game's draw after the callback returns
+API 10 adds object overrides for `ALPHABLENDENABLE`, `SRCBLEND`,
+`DESTBLEND`, `BLENDOP`, `ZWRITEENABLE` and `ZENABLE`. Declare
+`@api 10` to use these states in an object callback.
+
+The StateStack validates each request and applies it before the game's draw after the callback returns
 successfully. COM getters inside the callback read the current device state,
 so queued settings become visible to the game's draw later. With several
 subscribers, the last successful request for each state wins in script
 run order. An error drops that handler's requests. The game gets its
-previous values back after each draw.
+previous values back after each draw. If the device rejects a queued
+change, the plugin restores any earlier changes and draws with the game's state.
+
+For translucent material on a stock object, bind a pixel shader that
+writes an alpha value and enable blending around the object draw. To
+keep the game's depth test and draw order, leave `ZENABLE` unchanged.
+Set `ZWRITEENABLE` to 0 if the transparent surface should leave the
+depth buffer as it was. Layers still blend in the order Quest3D draws them.
 
 An object callback has a borrowed device pointer for queries.
 `state:diffuse()` and `state:draw_primitive_up(...)` are frame operations.
 The game's original draw proceeds regardless of the Lua return value.
+
+### `object:on_geometry(fn)`
+
+API 10. Registers `fn(device, state)` at script load or in `tw.on_ready`.
+The callback runs for each supported geometry stream inside the object.
+Quest3D has set up the material and texture stages by this point.
+It can still cull the geometry, and it sets the FVF and vertex streams
+inside the geometry renderer.
+
+An `on_draw` callback still runs once per object execution. Its queued
+settings are the defaults for all the geometry in that execution.
+Successful `on_geometry` requests override those defaults for their
+own geometry, in script run order. Both scopes restore the original
+device settings at the end of each draw. The script timing badge
+includes both callbacks.
+
+### `object:on_postprocess(fn)`
+
+API 10. Registers `fn(state)` at script load or in `tw.on_ready`.
+The callback runs for successful indexed triangle draws of this object in
+supported main-world branches for traffic, road, lane lines, shoulders,
+the player model and puzzle tiles.
+
+| Source | Late point | Notes |
+|---|---|---|
+| Traffic `RenderCommon #4339` | exit of `Render_IndustrialTunnel #523 Do_RenderRoad` | Main traffic only. Mesh capture supports `#4339 / #4368` in overlay and replace modes. |
+| Road `Render_IndustrialTunnel #7477 ZZRoadSurfaceWhite` | exit of `#523 Do_RenderRoad` | All three `Tune_Wall` LODs through `#144 Do_RenderRoadSurface`; overlay only. |
+| Lane lines `#1240 / #7486 / #1191 / #1353 / #1036` | exit of `#1027 Do_LaneLines` | Includes the optional four-lane branch; the effect runs beside the stock lane draws. |
+| Shoulder lines `#5713 / #6423` | exit of `#967 Do_ShoulderLines` | The effect runs beside the stock shoulder draws; Normal and Minimalist order them differently around the road. |
+| Player car main model: every `PlayerCarType` branch (`Rocket2`, `Skinny`, `Beatmobile`, `Ovol`, `Sword`, `Rocket`, `DragWarp`, `Sword2`, `Sword3`, `Ovol2`, `Boomer`, `Vegas`, `Boomer2`, `RocketPro`, `EraserElite`) and Portal Mode | exit of `RenderCommon #1 Do_RenderPlayer` | Main player branch only. Overlay capture accepts compatible `3D ObjectData` draws selected by the script. The callback also covers transparent hull panels and in-branch `Tune_Thruster` draws on supported branches. |
+| Puzzle tile grid and transition blocks (`RenderCommon #3573 / #3692 / #3970 / #4141`, `#2608`) | exit of `Render_IndustrialTunnel #1920 Do_RenderPuzzleBlocks` | Both presets, main world only; the Normal bloom pre-pass is excluded. Overlay only. |
+
+Road reflections and other secondary passes are skipped for the traffic route.
+At the shared road exit, road effects run before deferred traffic so
+translucent block draws blend with the finished road color.
+The host skips a queued callback if the color target, depth surface or
+viewport changed. Up to 256 source draws per frame share one queue budget
+across all routes. Set the base material in `on_draw` or `on_geometry`.
+
+Inside this callback, `state:geometry()` identifies the original geometry
+(the selected `Tune_Wall` LOD, tile batch, or `3D ObjectData`). Use
+`state:shader_pair` with `transforms` to bind the captured matrices, then
+`state:draw_effect` to draw your own geometry. A matching `capture_mesh`
+request from `on_geometry` lets you read the mesh's World matrix and replay
+the indexed draw. All routes can pass per-draw Lua values through
+`set_postprocess_data` and `postprocess_data`. See [the capture table](#statecapture_meshmode--hresult)
+for the supported game meshes.
+
+### `state:render_pass()` → string or nil
+
+API 10, inside `object:on_geometry`. Returns `"main"`, `"radial"`,
+`"reflection"`, or `"bloom"` for known game passes. Returns
+`"unknown"` when the call falls outside a recognized pass.
+Use it to select a pass even when several passes draw the same geometry
+into the same render target. Returns nil outside the owning geometry callback.
+The road, lane, shoulder and puzzle routes do not change the global
+classification: their `on_geometry` calls still report `"unknown"`, and every
+main player model keeps `"main"`. Inside `on_postprocess`, every route reports
+the source draw's `"unknown"` label.
+
+### `state:geometry()` → string, integer or nil
+
+API 10, inside `object:on_geometry` or `object:on_postprocess`. Returns the geometry channel's
+group file name and its zero-based channel index. Surfaces which share a
+geometry channel report the same pair. Returns nil when the geometry
+has no resolved group slot or outside the owning callback.
+
+### `state:texture_stage(stage)` → table or nil
+
+API 10, inside `object:on_geometry`. Reads the current fixed-function
+texture stage before this draw's queued overrides are applied.
+`stage` is an integer from 0 to 7. The result contains numeric
+`color_op`, `color_arg1`, `color_arg2`, `alpha_op` and boolean
+`texture_bound`. A disabled stage can still have a texture bound.
+Returns nil if the state cannot be read or the callback has ended.
+
+### `tw.dx.create_render_target(options)` → RenderTarget or nil, reason
+
+API 10. Declares a script-owned, sampleable 2D color target. Use
+`{width = 320, height = 180}` for absolute pixels or `{scale = 50}` for a
+percentage from 1 to 100 of the current render target's dimensions. Dimensions
+are checked against device caps and capped at 8192 per axis. `format` is
+`"rgba8"` by default, or `"rgbx8"` for a target without stored alpha.
+Each target has one mip level and one sample per pixel.
+
+Declare targets outside render callbacks. The first successful `with_target`
+allocates the GPU resource. A size change or a device Reset can require fresh
+allocation. In each case the script must initialize its contents before sampling.
+The host allows four live handles and 64 MiB of color pixels per script, with 32
+handles and 128 MiB of pixels shared by all scripts. A handle limit returns a
+reason at declaration. A device, format or memory failure returns an HRESULT
+from `with_target`.
+
+### `target:release()`
+
+API 10. Releases the underlying allocation and invalidates the handle.
+Returns true on success and false if already released or called in a render
+callback. Script disable, reload, and unload release all of the script's targets.
+
+### `state:target_info()` → table or nil, HRESULT
+
+API 10, inside `tw.dx.on_frame`. Reads the active color target, including
+inside `with_target`. Returns `width`, `height`, numeric D3D9
+`format`, `multisample_type`, `multisample_quality`, `samples` and boolean
+`depth`. `samples` is 1 without MSAA and nil for a nonmaskable MSAA mode
+whose sample count D3D9 cannot report here.
+
+### `state:with_target(target, fn, depth)` → HRESULT
+
+API 10, inside `tw.dx.on_frame`. Binds the script's target, gives it a
+viewport covering the texture, and calls `fn(state)`. An omitted `depth` or
+`"none"` detaches depth for the pass. `"scene"` shares the current depth surface
+for testing. The host checks its size, format and sample compatibility with the
+target, disables depth and stencil writes, and rejects attempts to enable them
+inside the pass. Color, depth, extra render targets, viewport, and state/binding
+changes made through `state` are restored on exit.
+
+Returns zero when the pass was entered successfully. A failed setup restores
+the previous bindings and returns a failing HRESULT without calling `fn`.
+Lua errors propagate after restoration. Target scopes cannot nest. A target
+that is still bound to a sampler must be unbound before entering its scope.
+
+### `state:clear_target(color)` → HRESULT
+
+API 10, inside `with_target`. Clears just the color of the script's current
+target to a packed `0xAARRGGBB` value. The game's target and depth are never
+cleared by this method.
+
+### `state:bind_texture(sampler, target)` → HRESULT
+
+API 10, inside `tw.dx.on_frame`. Binds a script-owned target already allocated
+by `with_target` to pixel sampler 0–15. Pass nil to unbind. Sampling the target
+currently being written is rejected. Settings such as minification and addressing
+can be selected with `sampler_state`. The binding is restored when the scope ends.
+
+### `state:draw_fullscreen()` → HRESULT
+
+API 10, inside `tw.dx.on_frame`. Draws a quad over the current viewport with
+UVs from 0 to 1. Uses the pixel shader selected by `state:shader` in the current
+scope, or a fixed-function copy from sampler 0. Depth, stencil, alpha testing,
+scissor, fog and culling are disabled for the quad. Blend and sampler settings
+come from the current scope. The helper restores its vertex input and other
+temporary state before returning.
+
+### `state:capture_mask(target, depth)` → HRESULT
+
+API 10. From `object:on_geometry` in the recognized `main` pass or main
+traffic branch, queues a white silhouette of the game's indexed triangle
+draw into the script's target. The traffic branch still reports `"unknown"`
+from `render_pass()`. The game can draw the same mesh for a block and its
+road reflection. Select the block's object channel when subscribing. Capture
+is rejected in the road reflection branch and in other unrecognized passes.
+The target must match the full size of the active game target, for example
+`tw.dx.create_render_target { scale = 100 }`. The game draws first, then the
+mask uses the same buffers and draw arguments while they are still bound. This
+supports fixed-function `XYZ` geometry without alpha testing. A successful Lua
+callback can request up to four distinct masks together with other callbacks
+on the same geometry. Drawing is skipped if the game culls it.
+
+The default `"scene"` depth tests against compatible game depth at the time of
+the draw and leaves it read-only. `"none"` records the projected silhouette
+without testing depth. Any attached scene depth must still be compatible with
+the mask target, because both modes keep that surface bound. The mask is cleared
+for its first capture each engine frame. Additional accepted draws into the same mask accumulate. The call
+returns zero when queued. Use `state:mask_info` for the result of the capture.
+
+### `state:mask_info(target)` → table or nil, HRESULT
+
+API 10, inside `tw.dx.on_frame` before opening a `with_target` pass. Returns
+`width`, `height`, and `draws` for a mask captured this frame whose dimensions
+match the output. Returns `nil, 1` if no draw was captured this frame, or
+`nil` and a failing HRESULT if the capture or output validation failed. A
+regular `with_target` write to the same texture invalidates the mask status.
+Use the target as a texture after a successful result. Its UVs follow the full
+render target, including when the game draws in an offset viewport.
 
 ```lua
 local dx = tw.dx
@@ -802,6 +989,13 @@ API 9. Creates a `D3DMATRIX[1]` output buffer for `GetTransform`.
 After a successful call, read `matrix[0].m[row][column]` with zero-based
 indices.
 
+### `tw.dx.structs.effect_vertices(count)`
+
+API 10. Creates a zero-initialized array with up to 3072 object-space vertices
+for `state:draw_effect`. Indices start at zero. Each vertex has the fields
+`x`, `y`, `z`, `nx`, `ny`, `nz`, `u` and `v`, corresponding to
+`POSITION0`, `NORMAL0` and `TEXCOORD0`.
+
 ### `state:render_state(state, value)` / `state:sampler_state(sampler, state, value)`
 
 Temporarily changes one render state or a sampler state on pixel sampler
@@ -810,6 +1004,13 @@ StateStack restores saved values before the next callback, including on
 a Lua error. In `object:on_draw` success means the request was queued for
 the object's draw. These methods return a signed HRESULT and return a
 negative value after the StateStack has expired.
+
+With API 10, object `render_state` accepts 0 or 1 for the blend and
+depth-write switches, and `ZB_FALSE` or `ZB_TRUE` for `ZENABLE`.
+`SRCBLEND` and `DESTBLEND` accept the listed blend factors, with
+`BLEND_SRCALPHASAT` available for the source only. Non-additive blend
+operations require device support. Unsupported object selectors return
+`E_NOTIMPL`, and invalid values return `E_INVALIDARG`.
 
 ### `state:max_anisotropy()`
 
@@ -829,7 +1030,8 @@ touched texture-stage state. Returns 0 on success.
 API 9. Starts background HLSL compilation with entry point `main`.
 Set `options.profile` to `"ps_3_0"`, `"vs_3_0"`, or `"ps_2_0"`.
 Source is limited to 1 MiB. Keep shader definitions in a single source
-file or string. Lua shaders have no `#include` resolver.
+file or string. Lua shaders have no `#include` resolver. Each script can
+retain eight jobs, including ready jobs.
 
 The file form accepts a name in this script's `tw.storage` folder. A
 cached value is copied when the job is submitted, including writes that
@@ -838,7 +1040,8 @@ opens it. An edit made externally before that open can be picked up. A
 script's `tw.storage` write or removal before the read completes fails
 the request. Submit the source string to compile bytes you already hold.
 A submission can fail immediately if the inputs or job limits prevent
-queueing it. Cancel obsolete jobs when recompiling.
+queueing it. Active compilation has a separate shared limit. Cancel
+obsolete jobs when recompiling.
 
 ### `job:poll()` → status, diagnostics
 
@@ -882,6 +1085,126 @@ returns a negative HRESULT. An object callback's constants apply to the
 stage for which that callback also queues a shader. The last successful
 subscriber for each stage supplies both its binding and its constants.
 
+### `state:shader_pair(vertex, pixel, options)` → HRESULT
+
+API 10. Inside `object:on_geometry`, queues a `vs_3_0` and a `ps_3_0`
+ShaderJob as a single replacement for an indexed triangle draw. The host
+checks the actual FVF at the draw and supports `XYZ | NORMAL`, with optional
+additional FVF fields. The shader must declare matching inputs and compatible
+vertex-to-pixel semantics. The last successful pair request for this geometry
+supplies both shaders. A Lua error discards that callback's request.
+
+Optional `options.vertex` and `options.pixel` each accept a block
+`{first = register, values = {…}}` containing consecutive float4 registers.
+`options.transforms` is the first of twelve vertex registers for the live
+`WORLD`, `VIEW`, and `PROJECTION` matrices, in that order. Each matrix occupies
+four registers in row-major order. Declare `row_major float4x4` in HLSL and
+multiply a row vector by the matrices in order. The transform register block
+cannot overlap `options.vertex`.
+
+Returns zero when both jobs and constant ranges are ready to queue. A job that
+is unavailable or has the wrong profile returns a failing HRESULT before any
+new pair is queued. If the device cannot read the inputs or apply the pair at
+draw time, it draws with the previous shaders and constants. It restores
+shader bindings and changed registers after submission.
+
+In `object:on_postprocess`, the pair and constants apply to subsequent
+`state:draw_effect` calls inside this callback. The transform block uses
+the matrices captured from the originating draw. The callback can choose
+a different valid pair for another effect draw.
+
+### `state:draw_effect(vertices)` → HRESULT
+
+API 10, inside `object:on_postprocess`. Draws the whole
+`tw.dx.structs.effect_vertices` array as a non-empty triangle list.
+Select a shader pair first. The call submits immediately with depth testing
+and read-only depth, then restores the device state. It defaults to
+straight alpha blending, no culling and RGB writes. Use `state:render_state`
+to change the blend factors, blend operation, blend enable or culling for
+the effect. Other state changes are refused in this callback.
+
+### `state:set_postprocess_data(value)` → HRESULT
+
+API 10, inside `object:on_geometry`. Stores a Lua value for that script's
+`on_postprocess` callbacks on the same object. Read transient graph values
+here and attach the values you need later. Each accepted source draw
+receives the value, including when one geometry callback submits multiple
+draws. The value is retained by reference until the queue is processed or
+cleared. Changes to a table are visible when the late callback reads it.
+Pass `nil` to clear the value. Supports data without a mesh capture request.
+
+### `state:postprocess_data()` → value or nil
+
+API 10, inside `object:on_postprocess`. Gets the value the current script
+attached to this source draw. Returns `nil` when no value is available.
+
+### `state:capture_mesh(mode)` → HRESULT
+
+API 10, inside `object:on_geometry`, with an `on_postprocess` callback
+registered by the same script on that object. Request `"overlay"` (the
+default) to retain the source mesh for additional draws. Request
+`"replace"` to move the source draw to the late phase. Both modes reuse
+the source vertex and index buffers. The host checks the expected vertex
+layout, 16-bit indices and the bounds of non-dynamic D3D9 buffers.
+
+| Source draws | Layout | Capture modes |
+|---|---|---|
+| Main traffic `RenderCommon #4339 / #4368` | `XYZ + NORMAL + TEX1` (32 bytes) | `"overlay"`, `"replace"` |
+| Main player model, ordinary `3D ObjectData` | `XYZ + NORMAL + TEX1` (32 bytes) or `XYZ + NORMAL + TEX3` (48 bytes) | `"overlay"` |
+
+Subscribe to the objects you want to capture. Player-model capture uses
+the exact channel class and the buffers bound for that draw. Procedural
+subclasses such as `Tune_Thruster` can rewrite their buffers during the
+frame, so they are excluded. This includes the procedural Beatmobile
+hull. The independent exhaust, reflections, radial blur and menu preview
+are outside the player route. Custom geometry and per-draw Lua data are
+available on the other postprocess routes.
+
+`S_OK` accepts the request for the upcoming draw. The host checks the
+actual buffers, compatible scene targets and queue space at submission.
+An unsupported request leaves the original draw in place and retains no
+mesh for that script. `mesh_deferred()` stays false.
+`"replace"` keeps the stock draw when the capture fails, the preceding
+frame missed the late phase, or a script requested draw state or a mask
+on the original draw. If multiple scripts request replacement, the
+first eligible script in run order owns it. If the late phase is lost
+after a replacement has already been accepted, the object may be absent
+for that frame. The host logs the missed draw and resumes stock rendering
+until the route reaches a valid late phase again.
+
+### `state:captured_world(out)` → matrix or nil, HRESULT
+
+API 10, inside `object:on_postprocess`, after a successful mesh capture
+for this script. Returns 16 numbers in row-major order (`_11` through
+`_44`), copied from the World matrix at the source indexed draw. Pass an
+optional `number[]` to reuse it. The method writes positions 1 through
+16 and returns that same table with `S_OK`. The values remain usable
+after the callback, including on later frames.
+
+Returns `nil, D3DERR_NOTAVAILABLE` if this script has no captured mesh for
+the draw. A stale state or the wrong callback returns `nil, E_HANDLE`.
+For a delayed replay, pass a saved World to your vertex shader through
+`shader_pair` constants and use the fresh mesh, View and Projection from
+the current draw.
+
+### `state:mesh_deferred()` → boolean
+
+API 10, inside `object:on_postprocess`. Returns `true` when the game draw
+was deferred for this script. In a replacement-only material, branch on
+this result before calling `state:draw_captured()` so that a stock fallback
+does not get a second surface drawn over it.
+
+### `state:draw_captured()` → HRESULT
+
+API 10, inside `object:on_postprocess`. Select a shader pair first. Replays
+the captured indexed mesh, with the depth, blend and state restoration
+rules of `state:draw_effect`. Use `shader_pair`'s `transforms` option to
+bind the original world, view and projection matrices. Returns
+`D3DERR_NOTAVAILABLE` if this script did not obtain a mesh for this draw.
+The host releases the mesh and attached data when the queue is consumed
+or invalidated, including on device Reset. `captured_world()` returns a
+copy of the matrix that can be saved independently of the mesh.
+
 ### `state:draw_primitive_up(primitive, count, vertices)`
 
 Draws a triangle list or strip from a `tw.dx.structs.vertices` array
@@ -903,12 +1226,44 @@ Numeric values for the Direct3D operations exposed in this release.
 Render state selectors. Use 0 and 1 for the corresponding off and on
 values. Multisample antialiasing needs a multisampled render target.
 
+### `tw.dx.constants.ZB_FALSE` / `tw.dx.constants.ZB_TRUE`
+
+API 10. Off and on values for `ZENABLE`.
+
+### `tw.dx.constants.SRCBLEND` / `tw.dx.constants.DESTBLEND` / `tw.dx.constants.BLENDOP`
+
+API 10. Select the source factor, destination factor and operation used
+when `ALPHABLENDENABLE` is set.
+
+### `tw.dx.constants.BLEND_ZERO` / `tw.dx.constants.BLEND_ONE` / `tw.dx.constants.BLEND_SRCCOLOR` / `tw.dx.constants.BLEND_INVSRCCOLOR`
+### `tw.dx.constants.BLEND_SRCALPHA` / `tw.dx.constants.BLEND_INVSRCALPHA` / `tw.dx.constants.BLEND_DESTALPHA` / `tw.dx.constants.BLEND_INVDESTALPHA`
+### `tw.dx.constants.BLEND_DESTCOLOR` / `tw.dx.constants.BLEND_INVDESTCOLOR` / `tw.dx.constants.BLEND_SRCALPHASAT`
+
+API 10. Blend factors. Use `BLEND_SRCALPHA` with `BLEND_INVSRCALPHA`
+for standard alpha blending. Use `BLEND_SRCALPHASAT` only with `SRCBLEND`.
+
+### `tw.dx.constants.BLENDOP_ADD` / `tw.dx.constants.BLENDOP_SUBTRACT` / `tw.dx.constants.BLENDOP_REVSUBTRACT` / `tw.dx.constants.BLENDOP_MIN` / `tw.dx.constants.BLENDOP_MAX`
+
+API 10. Operations that combine the source and destination colors.
+Operations other than `BLENDOP_ADD` depend on the device.
+
+### `tw.dx.constants.TOP_DISABLE` / `tw.dx.constants.TOP_MODULATE` / `tw.dx.constants.TOP_MODULATE2X` / `tw.dx.constants.TOP_SUBTRACT`
+### `tw.dx.constants.TA_DIFFUSE` / `tw.dx.constants.TA_TEXTURE`
+
+API 10. Fixed-function texture-stage operations and arguments used
+when examining `state:texture_stage(stage)`.
+
 ### `tw.dx.constants.CULLMODE` / `tw.dx.constants.FILLMODE` / `tw.dx.constants.COLORWRITEENABLE`
 ### `tw.dx.constants.CULL_NONE` / `tw.dx.constants.FILL_SOLID` / `tw.dx.constants.FILL_WIREFRAME` / `tw.dx.constants.COLORWRITE_RGBA`
 
 Render state selectors and their matching values for drawing without
 culling, filling solid or wireframe triangles, and writing all RGBA channels.
 The wireframe constant was added in API 7.
+
+### `tw.dx.constants.CULL_CW` / `tw.dx.constants.CULL_CCW`
+
+API 10. Culls clockwise or counterclockwise triangles when setting
+`CULLMODE` for `state:draw_effect`.
 
 ### `tw.dx.constants.MAGFILTER` / `tw.dx.constants.MINFILTER` / `tw.dx.constants.MIPFILTER` / `tw.dx.constants.MAXANISOTROPY`
 ### `tw.dx.constants.FILTER_POINT` / `tw.dx.constants.FILTER_LINEAR` / `tw.dx.constants.FILTER_ANISOTROPIC`
@@ -918,6 +1273,15 @@ anisotropy depend on the device. The point filter constant was added in API 7.
 `MIPFILTER` was added in API 8. Linear MIN and MAG with point MIP give
 bilinear filtering with nearest mip selection, and linear MIP blends the
 two nearest mip levels for trilinear filtering on textures with mipmaps.
+
+### `tw.dx.constants.ADDRESSU` / `tw.dx.constants.ADDRESSV` / `tw.dx.constants.ADDRESS_CLAMP` / `tw.dx.constants.FILTER_NONE`
+
+API 10. Sampler selectors and values for clamped texture coordinates
+and no mip filtering on a one-level texture.
+
+### `tw.dx.constants.FMT_A8R8G8B8` / `tw.dx.constants.FMT_X8R8G8B8`
+
+API 10. Numeric D3D9 format values for comparing with `state:target_info().format`.
 
 ### `tw.dx.constants.TRIANGLELIST` / `tw.dx.constants.TRIANGLESTRIP`
 
@@ -1011,7 +1375,9 @@ not resolve".
 
 ### `tw.api_version` → number
 
-The current version is `9`. API 9 adds HLSL jobs and shader bindings. API 8 adds mip filtering,
+The current version is `10`. API 10 adds object blend and depth state overrides,
+per-geometry callbacks and render pass context.
+API 9 adds HLSL jobs and shader bindings. API 8 adds mip filtering,
 anisotropy limits and ImportObject draw channels. API 7 adds individual object draw callbacks.
 API 6 adds [`tw.dx`](#twdx). API 5 adds approval for scripts
 that declare `@requires direct3d`. API 4 added [`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed)

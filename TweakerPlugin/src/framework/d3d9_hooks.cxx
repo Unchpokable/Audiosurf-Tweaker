@@ -22,7 +22,6 @@ using present_fn = long(__stdcall*)(LPDIRECT3DDEVICE9, const RECT*, const RECT*,
 using swap_chain_present_fn = long(__stdcall*)(IDirect3DSwapChain9*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
 using set_texture_fn = long(__stdcall*)(LPDIRECT3DDEVICE9, DWORD, IDirect3DBaseTexture9*);
 using draw_primitive_fn = long(__stdcall*)(LPDIRECT3DDEVICE9, D3DPRIMITIVETYPE, UINT, UINT);
-using draw_indexed_primitive_fn = long(__stdcall*)(LPDIRECT3DDEVICE9, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 
 enum class overlay_scene : std::uint8_t {
     // The game's own last scene of the frame, still open: the pass runs from the EndScene that closes it.
@@ -57,10 +56,11 @@ present_fn o_present = nullptr;
 swap_chain_present_fn o_swap_chain_present = nullptr;
 set_texture_fn o_set_texture = nullptr;
 draw_primitive_fn o_draw_primitive = nullptr;
-draw_indexed_primitive_fn o_draw_indexed_primitive = nullptr;
+tw::framework::d3d9::draw_indexed_fn o_draw_indexed_primitive = nullptr;
 
 tw::framework::d3d9::ui_plugin_draw_fn g_ui_draw = nullptr;
 tw::framework::d3d9::draw_intercept_fn g_draw_intercept = nullptr;
+thread_local tw::framework::d3d9::indexed_draw_wrapper_fn g_indexed_draw_wrapper = nullptr;
 
 // Registration happens once, at plugin load, from the single startup thread; the vectors are
 // read-only from then on. Same shape and same reasoning as wndproc_hub's subscriber vectors: a
@@ -644,14 +644,14 @@ long __stdcall hk_draw_indexed_primitive(LPDIRECT3DDEVICE9 p_device,
         return D3D_OK;
     }
 
-    return o_draw_indexed_primitive(
-        p_device,
-        primitive_type,
-        base_vertex_index,
-        min_vertex_index,
-        num_vertices,
-        start_index,
-        primitive_count);
+    if(g_indexed_draw_wrapper != nullptr && p_device == g_bound_device && !g_in_draw_intercept && !g_in_overlay_pass) {
+        g_in_draw_intercept = true;
+        const HRESULT result = g_indexed_draw_wrapper(p_device, { primitive_type, base_vertex_index, min_vertex_index, num_vertices,
+            start_index, primitive_count, o_draw_indexed_primitive });
+        g_in_draw_intercept = false;
+        return result;
+    }
+    return o_draw_indexed_primitive(p_device, primitive_type, base_vertex_index, min_vertex_index, num_vertices, start_index, primitive_count);
 }
 
 // There is deliberately no IDirect3DDevice9::Release hook.
@@ -714,7 +714,7 @@ bool attach_entries(const resolved_entries& entries, tw::framework::detour::susp
     o_present = reinterpret_cast<present_fn>(entries.present);
     o_set_texture = reinterpret_cast<set_texture_fn>(entries.set_texture);
     o_draw_primitive = reinterpret_cast<draw_primitive_fn>(entries.draw_primitive);
-    o_draw_indexed_primitive = reinterpret_cast<draw_indexed_primitive_fn>(entries.draw_indexed_primitive);
+    o_draw_indexed_primitive = reinterpret_cast<tw::framework::d3d9::draw_indexed_fn>(entries.draw_indexed_primitive);
 
     // CreateDevice last, so the device entries are a prefix whether or not it is part of this install.
     const std::array<tw::framework::detour::binding, 7> bindings { {
@@ -929,6 +929,11 @@ void attach_draw_interceptor(draw_intercept_fn fn)
 void detach_draw_interceptor()
 {
     g_draw_intercept = nullptr;
+}
+
+void set_indexed_draw_wrapper(indexed_draw_wrapper_fn wrapper) noexcept
+{
+    g_indexed_draw_wrapper = wrapper;
 }
 
 void initialize() noexcept

@@ -52,6 +52,8 @@ using group_tree_count_fn = int(__fastcall*)(A3d_ChannelGroup*, void*);
 using channel_by_name_fn = A3d_Channel*(__fastcall*)(A3d_ChannelGroup*, void*, const char*);
 using channel_by_index_fn = A3d_Channel*(__fastcall*)(A3d_ChannelGroup*, void*, int);
 using channel_name_fn = const char*(__fastcall*)(A3d_Channel*, void*);
+using channel_group_fn = A3d_ChannelGroup*(__fastcall*)(A3d_Channel*, void*);
+using channel_index_fn = int(__fastcall*)(A3d_Channel*, void*);
 
 // The frame spine. Without all four of these there is no per-frame entry to the graph at all, so a
 // missing one disables the whole engine layer.
@@ -120,6 +122,10 @@ struct group_table {
     void* channel_by_name = nullptr;
     void* channel_by_index = nullptr;
     void* channel_name = nullptr;
+
+    // Optional identity queries for a channel already executing in the graph.
+    void* channel_group = nullptr;
+    void* channel_index = nullptr;
 };
 
 // Safe to call repeatedly; only the first call does work. False means HighPoly.dll is not mapped yet

@@ -14,6 +14,7 @@ void unbind_device() noexcept;
 void device_reset() noexcept;
 void purge_discarded() noexcept;
 HRESULT prepare(int owner, int id, IDirect3DDevice9* device, binding& result) noexcept;
+HRESULT prepare_pair(int owner, int vertex_id, int pixel_id, IDirect3DDevice9* device, binding& result) noexcept;
 } // namespace tw::lua::shader
 
 namespace tw::lua::api

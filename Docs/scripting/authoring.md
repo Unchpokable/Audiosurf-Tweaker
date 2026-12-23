@@ -300,7 +300,7 @@ fields reached through a variable (`local hud = tw.hud; hud.txt()`) are not — 
 
 `"api"` in `twproject.json` is the version of the `tw` API your script is written against;
 `tw.api_version` in the game is the version the Tweaker provides. The built script carries yours in
-its header (for example, `-- @api 9`), and a Tweaker with an older API **does not run the script** — its row says
+its header (for example, `-- @api 10`), and a Tweaker with an older API **does not run the script** — its row says
 which version it needs — instead of letting it fail on the first name that version does not have.
 
 A name added in a later API than your project's `"api"` is a warning (TW0303): using it means the
@@ -316,30 +316,9 @@ can read the API version. The first enable asks for approval. Approval
 applies to the installed file's exact bytes, including line endings.
 Disabling the script or detecting a changed file clears its approval.
 
-To use [`tw.dx`](api-reference.md#twdx), set `"api": 6` in the project
-or use `-- @api 6` in a handwritten script. The device and StateStack are
-available inside `tw.dx.on_frame(function(device, state) ... end)` between
-world rendering and the stock HUD. Keep both values inside the callback.
-
-Set `"api": 7` for `tw.dx.object3d_ch(group, name_or_index):on_draw(fn)`.
-Use it to override supported render and sampler states for a specific
-Quest3D 3D Object. [Object draw API](api-reference.md#objecton_drawfn).
-Use API 8 for mip filtering, the device anisotropy limit or an ImportObject
-draw channel.
-
-Use API 9 to write HLSL. Start a compile with
-[`tw.dx.compile_shader`](api-reference.md#direct3d-9)
-or its storage-file form. Poll the returned job from a normal callback
-and pass the ready job to `state:shader(job)` during a Direct3D draw.
-The API uses the registers declared in your HLSL. Upload your own float4
-values through `state:shader_constants(stage, first, values)`.
-
-### Object callback timing
-
-In the in-game **Scripts** tab, the `on_draw` badge shows the time spent
-in a script's object callbacks, averaged in milliseconds per engine
-frame. It includes synchronous work done inside the callbacks.
-Queued render state changes and GPU execution happen later.
+For rendering scripts, use the [Direct3D 9 scripting guide](direct3d.md). It covers
+callback selection, scoped state, HLSL, captured meshes, and render targets with
+examples you can build in Script Dev.
 
 ## Errors point at your files
 

@@ -82,6 +82,9 @@ public:
     void viewport(const D3DVIEWPORT9& viewport) noexcept;
     // Saves the current scissor rectangle and sets `rect` on the device.
     void scissor_rect(const RECT& rect) noexcept;
+    // Records the viewport before an operation such as SetRenderTarget changes it implicitly.
+    // Target and depth changes record it themselves; this exposes the same capture early.
+    void save_viewport() noexcept;
 
     // Saves the vertex *declaration* and not the FVF, then calls SetFVF. Those are the same state
     // seen from two sides: SetFVF builds an implicit declaration and installs it, so a device the
@@ -181,6 +184,7 @@ private:
     // here.
     void bind_object(kind entry_kind, DWORD index, IUnknown* current, IUnknown* wanted) noexcept;
     void constants(kind entry_kind, UINT first_register, std::span<const float> values) noexcept;
+    bool save_viewport_if_changed(const D3DVIEWPORT9* wanted) noexcept;
 
     // Record the viewport/scissor the device has now, once, before the first render-target or
     // depth-stencil write (which resets them). False means the value could not be recorded and the

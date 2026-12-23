@@ -100,6 +100,10 @@ bool initialize() noexcept
     // registry, not the spine.
     group_table groups_resolved {};
     if(resolve_into(highpoly, k_groups, &groups_resolved)) {
+        groups_resolved.channel_group
+            = reinterpret_cast<void*>(::GetProcAddress(highpoly, "?GetChannelGroup@A3d_Channel@@QAEPAVA3d_ChannelGroup@@XZ"));
+        groups_resolved.channel_index
+            = reinterpret_cast<void*>(::GetProcAddress(highpoly, "?GetChannelIDIndexNr@A3d_Channel@@QAEHXZ"));
         g_group_table = groups_resolved;
         g_groups_ready = true;
     }

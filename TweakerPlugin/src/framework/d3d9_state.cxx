@@ -74,7 +74,9 @@ void state_scope::apply_object(kind entry_kind, DWORD index, IUnknown* object) n
 {
     switch(entry_kind) {
     case kind::texture:
-        m_device->SetTexture(index, reinterpret_cast<IDirect3DBaseTexture9*>(object));
+        if(FAILED(m_device->SetTexture(index, reinterpret_cast<IDirect3DBaseTexture9*>(object)))) {
+            m_complete = false;
+        }
         break;
     case kind::vertex_shader:
         if(FAILED(m_device->SetVertexShader(reinterpret_cast<IDirect3DVertexShader9*>(object)))) {
@@ -90,18 +92,24 @@ void state_scope::apply_object(kind entry_kind, DWORD index, IUnknown* object) n
         m_device->SetVertexDeclaration(reinterpret_cast<IDirect3DVertexDeclaration9*>(object));
         break;
     case kind::indices:
-        m_device->SetIndices(reinterpret_cast<IDirect3DIndexBuffer9*>(object));
+        if(FAILED(m_device->SetIndices(reinterpret_cast<IDirect3DIndexBuffer9*>(object)))) {
+            m_complete = false;
+        }
         break;
     case kind::render_target:
         // D3D9 refuses to unbind render target zero, so a null there is never put back - and never
         // has to be, because a device that had nothing bound to it could not have been drawn into
         // in the first place.
         if(object != nullptr || index != 0) {
-            m_device->SetRenderTarget(index, reinterpret_cast<IDirect3DSurface9*>(object));
+            if(FAILED(m_device->SetRenderTarget(index, reinterpret_cast<IDirect3DSurface9*>(object)))) {
+                m_complete = false;
+            }
         }
         break;
     case kind::depth_stencil:
-        m_device->SetDepthStencilSurface(reinterpret_cast<IDirect3DSurface9*>(object));
+        if(FAILED(m_device->SetDepthStencilSurface(reinterpret_cast<IDirect3DSurface9*>(object)))) {
+            m_complete = false;
+        }
         break;
     default:
         break;
@@ -388,7 +396,9 @@ void state_scope::stream_source(UINT stream, IDirect3DVertexBuffer9* buffer, UIN
     pushed->blob = blob;
     pushed->object = current;
 
-    m_device->SetStreamSource(stream, buffer, offset, stride);
+    if(FAILED(m_device->SetStreamSource(stream, buffer, offset, stride))) {
+        m_complete = false;
+    }
 }
 
 void state_scope::indices(IDirect3DIndexBuffer9* buffer) noexcept
@@ -420,28 +430,7 @@ bool state_scope::capture_viewport() noexcept
     // Unconditional, unlike viewport(): the target change this precedes is about to replace the
     // viewport, so an equal value is not a no-op. Being ahead of the targets in the entry list is
     // what makes reverse restore put the original back after them.
-    std::uint16_t offset = 0;
-    void* saved = reserve(sizeof(D3DVIEWPORT9), offset);
-    if(saved == nullptr) {
-        return false;
-    }
-
-    if(FAILED(m_device->GetViewport(static_cast<D3DVIEWPORT9*>(saved)))) {
-        m_complete = false;
-        m_blob_used = offset;
-        return false;
-    }
-
-    entry* pushed = push(kind::viewport);
-    if(pushed == nullptr) {
-        m_blob_used = offset;
-        return false;
-    }
-
-    pushed->blob = offset;
-    m_viewport_saved = true;
-
-    return true;
+    return save_viewport_if_changed(nullptr);
 }
 
 bool state_scope::capture_scissor() noexcept
@@ -496,39 +485,55 @@ void state_scope::viewport(const D3DVIEWPORT9& viewport) noexcept
             m_complete = false;
             return;
         }
-        if(std::memcmp(&current, &viewport, sizeof(D3DVIEWPORT9)) != 0) {
-            m_device->SetViewport(&viewport);
+        if(std::memcmp(&current, &viewport, sizeof(D3DVIEWPORT9)) == 0) {
+            return;
         }
+    }
+    else if(!save_viewport_if_changed(&viewport)) {
         return;
     }
 
+    if(FAILED(m_device->SetViewport(&viewport))) {
+        m_complete = false;
+    }
+}
+
+void state_scope::save_viewport() noexcept
+{
+    if(m_device != nullptr) {
+        capture_viewport();
+    }
+}
+
+bool state_scope::save_viewport_if_changed(const D3DVIEWPORT9* wanted) noexcept
+{
     std::uint16_t offset = 0;
     void* saved = reserve(sizeof(D3DVIEWPORT9), offset);
     if(saved == nullptr) {
-        return;
+        return false;
     }
 
     if(FAILED(m_device->GetViewport(static_cast<D3DVIEWPORT9*>(saved)))) {
         m_complete = false;
         m_blob_used = offset;
-        return;
+        return false;
     }
 
-    if(std::memcmp(saved, &viewport, sizeof(D3DVIEWPORT9)) == 0) {
+    if(wanted != nullptr && std::memcmp(saved, wanted, sizeof(D3DVIEWPORT9)) == 0) {
         m_blob_used = offset;
-        return;
+        return false;
     }
 
     entry* pushed = push(kind::viewport);
     if(pushed == nullptr) {
         m_blob_used = offset;
-        return;
+        return false;
     }
 
     pushed->blob = offset;
     m_viewport_saved = true;
 
-    m_device->SetViewport(&viewport);
+    return true;
 }
 
 void state_scope::scissor_rect(const RECT& rect) noexcept
@@ -653,11 +658,13 @@ void state_scope::render_target(DWORD index, IDirect3DSurface9* surface) noexcep
         return;
     }
 
-    // D3DERR_NOTFOUND for an index nothing is bound to. That is a value like any other here - it
-    // just restores as "leave it alone", see apply_object.
+    // An unbound secondary slot is reported as D3DERR_NOTFOUND and is restored as null.
     IDirect3DSurface9* current = nullptr;
-    if(FAILED(m_device->GetRenderTarget(index, &current))) {
-        current = nullptr;
+    const HRESULT read = m_device->GetRenderTarget(index, &current);
+    if((FAILED(read) && (index == 0 || read != D3DERR_NOTFOUND)) || (index == 0 && current == nullptr)) {
+        release_object(current);
+        m_complete = false;
+        return;
     }
 
     if(current == surface) {
@@ -685,8 +692,11 @@ void state_scope::depth_stencil(IDirect3DSurface9* surface) noexcept
     // A device created without a depth buffer fails here rather than returning null, and that is not
     // an error - it means there is nothing to put back.
     IDirect3DSurface9* current = nullptr;
-    if(FAILED(m_device->GetDepthStencilSurface(&current))) {
-        current = nullptr;
+    const HRESULT read = m_device->GetDepthStencilSurface(&current);
+    if(FAILED(read) && read != D3DERR_NOTFOUND) {
+        release_object(current);
+        m_complete = false;
+        return;
     }
 
     if(current == surface) {

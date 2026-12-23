@@ -122,4 +122,8 @@ void bust_memo(const channel_ref& ref) noexcept;
 
 // The channel's name field, through the exported one-instruction accessor. May return null.
 [[nodiscard]] const char* name_of(A3d_Channel* channel) noexcept;
+
+// A channel executing on the engine thread can report its own group and slot.
+// The file name is borrowed for the current call. A detached channel has no address.
+[[nodiscard]] const char* address_of(A3d_Channel* channel, int& index) noexcept;
 } // namespace tw::engine::channels
