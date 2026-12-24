@@ -87,7 +87,9 @@ void state_scope::apply_object(kind entry_kind, DWORD index, IUnknown* object) n
         }
         break;
     case kind::vertex_declaration:
-        m_device->SetVertexDeclaration(reinterpret_cast<IDirect3DVertexDeclaration9*>(object));
+        if(FAILED(m_device->SetVertexDeclaration(reinterpret_cast<IDirect3DVertexDeclaration9*>(object)))) {
+            m_complete = false;
+        }
         break;
     case kind::indices:
         if(FAILED(m_device->SetIndices(reinterpret_cast<IDirect3DIndexBuffer9*>(object)))) {
@@ -399,6 +401,33 @@ void state_scope::stream_source(UINT stream, IDirect3DVertexBuffer9* buffer, UIN
     }
 }
 
+void state_scope::stream_frequency(UINT stream, UINT frequency) noexcept
+{
+    if(m_device == nullptr) {
+        return;
+    }
+
+    UINT previous = 0;
+    if(FAILED(m_device->GetStreamSourceFreq(stream, &previous))) {
+        m_complete = false;
+        return;
+    }
+    if(previous == frequency) {
+        return;
+    }
+
+    entry* pushed = push(kind::stream_frequency);
+    if(pushed == nullptr) {
+        return;
+    }
+
+    pushed->index = static_cast<std::uint8_t>(stream);
+    pushed->value = previous;
+    if(FAILED(m_device->SetStreamSourceFreq(stream, frequency))) {
+        m_complete = false;
+    }
+}
+
 void state_scope::indices(IDirect3DIndexBuffer9* buffer) noexcept
 {
     if(m_device == nullptr) {
@@ -458,7 +487,7 @@ bool state_scope::save_viewport_if_changed(const D3DVIEWPORT9* wanted) noexcept
     return true;
 }
 
-void state_scope::constants(kind entry_kind, UINT first_register, std::span<const float> values) noexcept
+void state_scope::constants(kind entry_kind, UINT first_register, std::span<const float> values, constant_restore restore) noexcept
 {
     if(m_device == nullptr) {
         return;
@@ -491,7 +520,8 @@ void state_scope::constants(kind entry_kind, UINT first_register, std::span<cons
         return;
     }
 
-    if(std::memcmp(floats, values.data(), bytes) == 0) {
+    const bool unchanged = std::memcmp(floats, values.data(), bytes) == 0;
+    if(unchanged && restore == constant_restore::when_changed) {
         m_blob_used = offset;
         return;
     }
@@ -506,19 +536,21 @@ void state_scope::constants(kind entry_kind, UINT first_register, std::span<cons
     pushed->count = static_cast<std::uint16_t>(registers);
     pushed->blob = offset;
 
-    const HRESULT set = pixel ? m_device->SetPixelShaderConstantF(first_register, values.data(), registers)
-                              : m_device->SetVertexShaderConstantF(first_register, values.data(), registers);
-    m_complete = m_complete && SUCCEEDED(set);
+    if(!unchanged) {
+        const HRESULT set = pixel ? m_device->SetPixelShaderConstantF(first_register, values.data(), registers)
+                                  : m_device->SetVertexShaderConstantF(first_register, values.data(), registers);
+        m_complete = m_complete && SUCCEEDED(set);
+    }
 }
 
-void state_scope::vertex_constants(UINT first_register, std::span<const float> values) noexcept
+void state_scope::vertex_constants(UINT first_register, std::span<const float> values, constant_restore restore) noexcept
 {
-    constants(kind::vertex_constants, first_register, values);
+    constants(kind::vertex_constants, first_register, values, restore);
 }
 
-void state_scope::pixel_constants(UINT first_register, std::span<const float> values) noexcept
+void state_scope::pixel_constants(UINT first_register, std::span<const float> values, constant_restore restore) noexcept
 {
-    constants(kind::pixel_constants, first_register, values);
+    constants(kind::pixel_constants, first_register, values, restore);
 }
 
 void state_scope::render_target(DWORD index, IDirect3DSurface9* surface) noexcept
@@ -619,6 +651,9 @@ void state_scope::restore() noexcept
             release_object(one.object);
             break;
         }
+        case kind::stream_frequency:
+            m_device->SetStreamSourceFreq(one.index, one.value);
+            break;
 
         case kind::vertex_constants:
             m_device->SetVertexShaderConstantF(one.token, reinterpret_cast<const float*>(&m_blob[one.blob]), one.count);
