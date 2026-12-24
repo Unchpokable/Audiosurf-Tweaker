@@ -7,6 +7,7 @@
 #include "lua/api/api_hooks.hxx"
 #include "lua/lua_diag.hxx"
 #include "lua/lua_host.hxx"
+#include "lua/lua_profiler_ui.hxx"
 #include "lua/lua_registry.hxx"
 #include "lua/lua_sched.hxx"
 
@@ -46,6 +47,7 @@ constexpr float k_approval_wrap_width = 420.f;
 constexpr float k_min_draw_timing_ms = 0.0005f;
 
 int g_tab_handle = -1;
+bool g_show_profiler = false;
 
 // One set of controls per script row, indexed by row. Kept alive across frames because each widget
 // owns its own hover/press animation - rebuilding them per frame would freeze a thumb mid-slide.
@@ -65,6 +67,8 @@ std::vector<char> g_expanded;
 std::size_t g_built_for = 0;
 
 button g_rescan_button { "lua_scripts_rescan", ImVec2 { k_button_w, k_control_h } };
+button g_profiler_button { "lua_scripts_profiler", ImVec2 { k_button_w, k_control_h } };
+button g_profiler_back_button { "lua_profiler_back", ImVec2 { 120.f, k_control_h } };
 
 std::optional<approval_prompt> g_approval_prompt;
 bool g_open_approval_prompt = false;
@@ -647,19 +651,32 @@ void draw_tab()
 
     draw_status();
 
+    if(g_show_profiler) {
+        g_profiler_back_button.update("Back to Scripts");
+        if(g_profiler_back_button.clicked()) {
+            g_show_profiler = false;
+            return;
+        }
+        tw::lua::profiler::draw();
+        return;
+    }
+
     // Before the count is read: a rescan can add rows, and this frame should already draw them.
     // Picks up scripts dropped into the folder or deleted from it while the game runs - and TweakerUI
     // asks for the same thing over IPC after it installs or removes one (lua_remote).
-    const float rescan_y = ImGui::GetCursorScreenPos().y;
     g_rescan_button.set_label("Rescan");
     g_rescan_button.update();
     if(g_rescan_button.clicked()) {
         tw::lua::registry::rescan();
     }
+    if(ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Picks up scripts added to or removed from the Scripts folder.");
+    }
     ImGui::SameLine(0.f, 10.f);
-    ImGui::SetCursorScreenPos(
-        ImVec2 { ImGui::GetCursorScreenPos().x, rescan_y + (k_control_h - ImGui::GetTextLineHeight()) * 0.5f });
-    ImGui::TextColored(theme::text_faint, "Picks up scripts added to or removed from the Scripts folder.");
+    g_profiler_button.update("Profiler");
+    if(g_profiler_button.clicked()) {
+        g_show_profiler = true;
+    }
     ImGui::TextColored(theme::text_faint, "Scripts run top to bottom - drag a row by its handle to change the order.");
     ImGui::Dummy(ImVec2 { 0.f, 2.f });
 

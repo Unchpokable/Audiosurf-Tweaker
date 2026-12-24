@@ -2,7 +2,7 @@
 
 [← Back to the scripting manual](../scripting.md) · [API reference](api-reference.md#direct3d-9)
 
-Use Direct3D scripting to change a game's material, draw triangles in the world, or build an effect before the stock HUD. The examples use Lua API 10 and the Steam game's channel IDs. Each example can run as its own script. Run one at a time when comparing the stock look.
+Use Direct3D scripting to change a game's material, draw triangles in the world, or build an effect before the stock HUD. The examples use the Steam game's channel IDs. Start with Lua API 10 and use API 11 for captured-mesh batches.
 
 ## Setup and approval
 
@@ -199,6 +199,130 @@ A route ties a source draw to a destination in the game graph. Use `state:geomet
 - **Draw your own geometry.** In `on_postprocess`, request a pair with `transforms = 0`, fill a reusable `dx.structs.effect_vertices(count)` array and pass it to `state:draw_effect`. A vertex exposes `x, y, z`, `nx, ny, nz` and `u, v`. Supply a multiple of three vertices in local coordinates for the captured world matrix, or have the shader project your own coordinates. The default draw uses straight alpha, depth testing with read-only depth, and no culling. It can extend beyond the original mesh.
 - **Draw the same mesh again.** Request `capture_mesh("overlay")` in `on_geometry` and call `draw_captured()` after choosing a pair in `on_postprocess`. The game's original draw stays in the scene. Capture covers the main traffic mesh and compatible `3D ObjectData` meshes in the main player route. [Mesh capture reference](api-reference.md#statecapture_meshmode--hresult)
 - **Move an existing draw.** Request `"replace"` as in the traffic example. Keep the original callback free of state overrides and mask requests when requesting replacement. If multiple scripts request replacement, the first eligible script has control. A missed late destination can leave the mesh absent for one frame before the host resumes the stock draw.
+
+### Repeat a mesh with shared state
+
+With API 11, prepare one batch when instance parameters change and reuse it for each matching
+captured mesh. For example, a vertex shader can read a view-space offset in `c12`, and the pixel
+shader can read tint and gain in `c0`. Keep those registers free when calling `shader_pair`.
+The original World, View and Projection can still be supplied with `transforms = 0`.
+Here `object` is the subscribed Object3DChannel, and `vertex` and `pixel` are ready shader jobs
+with those inputs. Declare `@api 11` in the script header.
+
+```lua
+local copies = tw.dx.prepare_captured_batch(2, {
+    vertex = { first = 12, registers = 1 },
+    pixel = { first = 0, registers = 1 },
+}, {
+    -0.5, 0, 0, 0,  0.3, 0.8, 1, 0.5,
+     0.5, 0, 0, 0,  0.3, 0.8, 1, 0.3,
+})
+
+object:on_geometry(function(_, state)
+    state:capture_mesh("overlay")
+end)
+
+object:on_postprocess(function(state)
+    if state:shader_pair(vertex, pixel, { transforms = 0 }) ~= 0 then return end
+    local result, submitted = state:draw_captured_batch(copies)
+    if result < 0 then
+        tw.warn(("Mesh batch stopped after %d copies (%d)"):format(submitted, result))
+    end
+end)
+```
+
+Batching shares device state across the repeats. The driver still receives one indexed draw per
+instance, and the final blending follows the supplied instance order.
+
+### Keep a mesh across frames
+
+Use `copy_mesh` when you need geometry independently of the game's draw and
+`bake_mesh` when several parts should render as one mesh. Take each part's World
+matrix in the same scene pass if relative pose matters. `state:captured_world()`
+provides that matrix when you have requested a mesh capture for that draw. After
+building the persistent mesh, draw it from the root part's `on_postprocess`.
+You can stop requesting mesh captures after the build succeeds.
+
+The example assumes `parts` is a list of geometry channel indices and their
+World matrices in the same `group`. `object` is the render object for the root
+part and `vertex` and `pixel` are ready shader jobs.
+
+```lua
+local dx = tw.dx
+local baked
+
+local function build_once(group, parts, root)
+    if baked then return 0 end
+    local inputs = {}
+    local status
+    for i, part in ipairs(parts) do
+        local mesh
+        mesh, status = dx.copy_mesh(group, part.index)
+        if not mesh then break end
+        inputs[i] = { mesh = mesh, world = part.world }
+    end
+
+    if #inputs == #parts then
+        baked, status = dx.bake_mesh(inputs, root)
+    end
+    for _, part in ipairs(inputs) do part.mesh:release() end
+    return status
+end
+
+object:on_postprocess(function(state)
+    if not baked then return end
+    if state:shader_pair(vertex, pixel, { transforms = 0 }) == 0 then
+        local hr = state:draw_mesh(baked)
+        if hr < 0 then tw.warn(("Mesh draw failed (%d)"):format(hr)) end
+    end
+end)
+```
+
+Call `build_once` when the selected channels and poses are available. For a
+single part, `copy_mesh` already produces a drawable handle. A handle stays
+valid when the source CGR group unloads. Release stored handles when replacing
+the mesh or when the effect no longer needs it. See the [mesh API reference](api-reference.md#twdxcopy_meshgroup-name_or_index--mesh-or-nil-hresult) for the shader inputs and limits.
+
+### Draw many copies with hardware instancing
+
+Choose the instance fields your vertex shader reads and pass the same
+layout to `prepare_instances`. The vertex shader can forward instance
+fields to the pixel shader through its output semantics. Here the instance
+record has a view-space offset and a tint with opacity.
+
+```hlsl
+struct InstanceVertex
+{
+    float3 position : POSITION0;
+    float3 normal : NORMAL0;
+    float2 uv : TEXCOORD0;
+    float3 offset : TEXCOORD3;
+    float4 tint : TEXCOORD5;
+};
+```
+
+```lua
+local dx = tw.dx
+local copies = dx.prepare_instances(2, { [3] = 3, [5] = 4 }, {
+    -0.5, 0, 0,   0.3, 0.8, 1, 0.5,
+     0.5, 0, 0,   0.3, 0.8, 1, 0.3,
+})
+
+object:on_postprocess(function(state)
+    if state:shader_pair(vertex, pixel, { transforms = 0 }) ~= 0 then return end
+    local hr = state:draw_mesh_instanced(baked, copies)
+    if hr < 0 then tw.warn(("Instanced draw failed (%d)"):format(hr)) end
+end)
+```
+
+This example uses the stored `baked` mesh and the subscribed root `object`
+from the previous section. For an overlay capture instead, request
+`capture_mesh("overlay")` on the source draw and call
+`state:draw_captured_instanced(copies)` at its destination. Both paths reuse
+the batch when you render multiple parts with the same instance rows.
+Scene depth and blending still apply to every resulting fragment. GPU cost
+depends on the mesh, shader, and how much the copies overlap.
+[Direct3D 9 hardware instancing](https://learn.microsoft.com/en-us/windows/win32/direct3d9/efficiently-drawing-multiple-instances-of-geometry)
 
 Depth describes the scene **at the route's destination**. Later game passes can still draw over your effect. When checking occlusion, put a bright world-space effect partly behind another object. A screen-space marker can confirm that a callback ran, but its depth says little about an actual surface. For transparent traffic, compare the same effect with stock blocks and with deferred transparent blocks.
 

@@ -17,6 +17,39 @@ The downside is that slow code is a frame rate drop, and only you can prevent it
 
 ## Performance
 
+### In-game profiler
+
+Open **Scripts → Profiler** in the Tweaker overlay and select **Record**. You can close the overlay
+while you play. The profiler keeps up to 15 seconds of completed engine frames in memory, subject to
+frame and memory limits. The panel shows how many seconds are available. **Stop** selects the
+slowest engine frame in that history. You can also click a peak or use the slider to inspect nearby
+frames. Select a script to see the call count, total time and mean time for each callback type.
+
+**Lua callbacks** measures elapsed time on the game thread, including synchronous API calls made
+inside callbacks. Nested callbacks are attributed to their own script. Deferred rendering work
+outside the callbacks is outside this total. **Engine frame** measures from the selected engine
+tick to the next tick and already includes time spent in the frame's Lua callbacks. **Present
+interval** measures from the selected frame's Present to the next Present. **Present call** measures
+time inside the call, including any waiting. GPU execution time is a separate measurement.
+The profiler skips loading frames. The newest sample may still be waiting for its next Present,
+and a reset or missed Present can leave that interval unavailable.
+
+Select a script under **D3D details** before recording to inspect its native
+`on_postprocess` operations. **Peak Lua** jumps to the frame with the most time in Lua callbacks.
+The detail table counts draw submissions and shows CPU time for shader-pair preparation,
+reading captured data, setting and restoring draw state, and submitting draws. **Other
+on_postprocess time** includes Lua work, argument packing and operations outside those timers.
+Callback cleanup runs after Lua returns. The shared queue covers all scripts, and its enqueue
+time includes mesh capture.
+
+`Upload instance stream` counts changed instance data sent to the device.
+`Submit instanced mesh` times one indexed Direct3D call per hardware batch.
+An `InstanceBatch` can hold up to 256 rows with 20 floats per row. The
+profiler measures submission on the game thread. The GPU still processes
+each instance's vertices and fragments.
+
+### Keeping callbacks cheap
+
 The scripting layer is built to be cheap — calls from Lua into the plugin are compiled into direct
 native calls rather than going through a slow generic bridge, so an individual call costs very
 little. Budget is spent on *how many* things you do, not on the fact that you are doing them from

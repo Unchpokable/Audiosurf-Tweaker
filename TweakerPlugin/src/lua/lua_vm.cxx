@@ -86,6 +86,14 @@ const entry_point k_entry_points[] = {
     TW_LUA_ENTRY(tw_dx_capture_mesh),
     TW_LUA_ENTRY(tw_dx_mesh_deferred),
     TW_LUA_ENTRY(tw_dx_draw_captured),
+    TW_LUA_ENTRY(tw_dx_draw_captured_batch),
+    TW_LUA_ENTRY(tw_dx_copy_mesh),
+    TW_LUA_ENTRY(tw_dx_bake_mesh),
+    TW_LUA_ENTRY(tw_dx_mesh_info),
+    TW_LUA_ENTRY(tw_dx_mesh_release),
+    TW_LUA_ENTRY(tw_dx_draw_mesh),
+    TW_LUA_ENTRY(tw_dx_draw_captured_instanced),
+    TW_LUA_ENTRY(tw_dx_draw_mesh_instanced),
 
     // api_core
     TW_LUA_ENTRY(tw_script_enter),

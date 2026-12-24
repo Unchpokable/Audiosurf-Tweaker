@@ -10,6 +10,7 @@
 #include "lua/lua_d3d.hxx"
 #include "lua/lua_diag.hxx"
 #include "lua/lua_log.hxx"
+#include "lua/lua_profiler.hxx"
 #include "lua/lua_registry.hxx"
 #include "lua/lua_remote.hxx"
 #include "lua/lua_sched.hxx"
@@ -83,6 +84,7 @@ void initialize() noexcept
     }
 
     tw::lua::sched::initialize();
+    tw::lua::profiler::initialize();
 
     // Before any script runs: a body may read its settings.
     tw::lua::storage::initialize(tw::plugin::paths::script_data_dir());
@@ -108,6 +110,7 @@ void shutdown() noexcept
     tw::lua::d3d::shutdown();
     tw::lua::api::clear_subscriptions();
 
+    tw::lua::profiler::shutdown();
     tw::lua::sched::shutdown();
     tw::lua::tabs::clear();
 

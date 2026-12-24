@@ -52,9 +52,13 @@
 
 namespace tw::framework::d3d9
 {
-class state_scope
-{
+class state_scope {
 public:
+    enum class constant_restore {
+        when_changed,
+        always,
+    };
+
     explicit state_scope(IDirect3DDevice9* device) noexcept;
 
     // Restores. Doing it here rather than only in an explicit call is what makes an early return out
@@ -77,6 +81,7 @@ public:
     void vertex_shader(IDirect3DVertexShader9* shader) noexcept;
     void pixel_shader(IDirect3DPixelShader9* shader) noexcept;
     void stream_source(UINT stream, IDirect3DVertexBuffer9* buffer, UINT offset, UINT stride) noexcept;
+    void stream_frequency(UINT stream, UINT frequency) noexcept;
     void indices(IDirect3DIndexBuffer9* buffer) noexcept;
     void viewport(const D3DVIEWPORT9& viewport) noexcept;
     // Record the viewport before an operation such as SetRenderTarget changes it implicitly.
@@ -94,8 +99,12 @@ public:
     // Four floats per register, starting at `first_register`. Only the registers covered by `values`
     // are read and written - the gaps between the runs a shader declares belong to its own literals,
     // and a scope that saved the whole file would be as expensive as the state block this replaces.
-    void vertex_constants(UINT first_register, std::span<const float> values) noexcept;
-    void pixel_constants(UINT first_register, std::span<const float> values) noexcept;
+    // Keep an undo entry even when the value already matches if the caller will write
+    // successive values to this same range before the scope ends.
+    void vertex_constants(
+        UINT first_register, std::span<const float> values, constant_restore restore = constant_restore::when_changed) noexcept;
+    void pixel_constants(
+        UINT first_register, std::span<const float> values, constant_restore restore = constant_restore::when_changed) noexcept;
 
     // The three a state block never covered. `render_target`/`depth_stencil` treat "nothing bound"
     // as a value like any other, so a pass that binds an offscreen surface gets the back buffer put
@@ -133,6 +142,7 @@ private:
         pixel_shader,
         vertex_declaration,
         stream_source,
+        stream_frequency,
         indices,
         viewport,
         vertex_constants,
@@ -171,7 +181,7 @@ private:
     // Takes over the reference `current` arrives with: it either becomes the entry's or is released
     // here.
     void bind_object(kind entry_kind, DWORD index, IUnknown* current, IUnknown* wanted) noexcept;
-    void constants(kind entry_kind, UINT first_register, std::span<const float> values) noexcept;
+    void constants(kind entry_kind, UINT first_register, std::span<const float> values, constant_restore restore) noexcept;
     bool save_viewport_if_changed(const D3DVIEWPORT9* wanted) noexcept;
 
     IDirect3DDevice9* m_device;

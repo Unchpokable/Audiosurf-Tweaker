@@ -35,7 +35,10 @@ namespace TweakerLuaLinker.Api
             w.Append("-- folder holding this file to Lua.workspace.library.\n");
 
             // Handle types first: the constructors below name them in their @return.
-            foreach (var type in api.Types.Keys.Select(k => k[..k.IndexOf(':')]).Distinct().OrderBy(t => t, StringComparer.Ordinal))
+            var handleTypes = api.Types.Keys.Select(k => k[..k.IndexOf(':')])
+                .Concat(api.Globals.Values.Select(entry => entry.Returns).OfType<string>())
+                .Distinct().OrderBy(type => type, StringComparer.Ordinal);
+            foreach (var type in handleTypes)
             {
                 w.Append('\n');
                 w.Append("---@class tw.").Append(type).Append('\n');
