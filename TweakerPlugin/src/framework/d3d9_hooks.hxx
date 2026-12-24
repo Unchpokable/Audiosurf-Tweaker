@@ -34,6 +34,11 @@ void detach_ui_plugin();
 void attach_device_reset_listener(device_reset_listener_fn pre, device_reset_listener_fn post);
 void detach_device_reset_listener(device_reset_listener_fn pre, device_reset_listener_fn post);
 
+// Optional timing for the bound device's outermost Present, excluding overlay drawing.
+// Set from the render thread. A null observer avoids reading the clock.
+using present_observer_fn = void (*)(std::int64_t begin, std::int64_t end, HRESULT result) noexcept;
+void set_present_observer(present_observer_fn observer) noexcept;
+
 using device_bind_fn = void (*)(IDirect3DDevice9* device, HWND hwnd);
 using device_unbind_fn = void (*)();
 

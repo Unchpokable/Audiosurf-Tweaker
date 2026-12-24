@@ -18,6 +18,8 @@ target_sources(TweakerPlugin PRIVATE
     lua_registry.cxx
     lua_script.cxx
     lua_sched.cxx
+    lua_profiler.cxx
+    lua_profiler_ui.cxx
     lua_tabs.cxx
     lua_storage.cxx
     lua_diag.cxx
