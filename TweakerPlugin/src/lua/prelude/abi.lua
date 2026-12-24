@@ -62,6 +62,14 @@ local SIG = {
     tw_dx_capture_mesh    = "int32_t (*)(uint64_t, int)",
     tw_dx_mesh_deferred  = "int (*)(uint64_t)",
     tw_dx_draw_captured  = "int32_t (*)(uint64_t)",
+    tw_dx_draw_captured_batch = "int32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, const float*, uint32_t, uint32_t*)",
+    tw_dx_copy_mesh = "int32_t (*)(int, const char*, const char*, int, int*)",
+    tw_dx_bake_mesh = "int32_t (*)(int, const int*, const float*, uint32_t, uint32_t, int*)",
+    tw_dx_mesh_info = "int (*)(int, int, uint32_t*)",
+    tw_dx_mesh_release = "int (*)(int, int)",
+    tw_dx_draw_mesh = "int32_t (*)(uint64_t, int)",
+    tw_dx_draw_captured_instanced = "int32_t (*)(uint64_t, const uint32_t*, const float*, uint32_t)",
+    tw_dx_draw_mesh_instanced = "int32_t (*)(uint64_t, int, const uint32_t*, const float*, uint32_t)",
 
     -- api_core
     tw_script_enter       = "int (*)(int, int)",

@@ -12,6 +12,7 @@
 #include "framework/d3d9_hooks.hxx"
 #include "framework/d3d9_state.hxx"
 
+#include "lua/lua_d3d_bake.hxx"
 #include "lua/lua_d3d_pass.hxx"
 #include "lua/lua_d3d_target.hxx"
 #include "lua/lua_log.hxx"
@@ -19,6 +20,8 @@
 #include "lua/lua_sched.hxx"
 #include "lua/lua_shader.hxx"
 #include "lua/lua_vm.hxx"
+
+#include <numeric>
 
 namespace
 {
@@ -31,6 +34,24 @@ namespace groups = tw::engine::groups;
 namespace log = tw::lua::log;
 namespace shader = tw::lua::shader;
 using tw::lua::d3d::draw_callback;
+using tw::lua::d3d::profile_operation;
+
+// Scope timers are armed only during detailed recording. Once armed they report the
+// elapsed render-thread time, including time spent inside a D3D9 call.
+class profile_scope {
+public:
+    explicit profile_scope(profile_operation operation, bool selected = true) noexcept;
+    ~profile_scope() noexcept;
+    profile_scope(const profile_scope&) = delete;
+    profile_scope& operator=(const profile_scope&) = delete;
+
+    void finish() noexcept;
+
+private:
+    profile_operation m_operation;
+    decltype(tw::lua::d3d::profile_observer::finished) m_finished;
+    LARGE_INTEGER m_begin;
+};
 
 constexpr GUID k_object { 0x10C20C0A, 0x7A55, 0x4084, { 0x86, 0x76, 0x95, 0xE5, 0x69, 0x9B, 0xCE, 0xC2 } };
 constexpr GUID k_import_object { 0x624FAFE1, 0x326D, 0x4444, { 0x87, 0x68, 0xD0, 0xD4, 0x05, 0xFE, 0x0D, 0x23 } };
@@ -48,6 +69,23 @@ constexpr std::size_t k_max_postprocess_draws = 256;
 constexpr std::size_t k_no_postprocess_draw = k_max_postprocess_draws;
 constexpr DWORD k_effect_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1;
 constexpr DWORD k_player_tex3_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX3;
+
+constexpr UINT k_max_instances = 256;
+constexpr UINT k_instance_first_texcoord = 3;
+constexpr UINT k_instance_field_count = 5;
+constexpr UINT k_instance_field_components = 4;
+constexpr UINT k_max_instance_values = k_max_instances * k_instance_field_count * k_instance_field_components;
+constexpr std::size_t k_instance_declaration_cache_size = 8;
+// Both supported FVF layouts begin with position, normal and the first UV set.
+constexpr D3DVERTEXELEMENT9 k_instance_mesh_elements[] {
+    { 0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+    { 0, 12, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL, 0 },
+    { 0, 24, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+};
+constexpr D3DVERTEXELEMENT9 k_instance_part_position { 0, 32, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1 };
+constexpr BYTE k_instance_element_types[] {
+    D3DDECLTYPE_UNUSED, D3DDECLTYPE_FLOAT1, D3DDECLTYPE_FLOAT2, D3DDECLTYPE_FLOAT3, D3DDECLTYPE_FLOAT4,
+};
 
 struct render_state_rule {
     DWORD state;
@@ -352,6 +390,22 @@ struct captured_mesh {
     UINT stride = 0;
 };
 
+using instance_layout = std::array<UINT, k_instance_field_count>;
+
+struct instance_declaration {
+    std::unique_ptr<IDirect3DVertexDeclaration9, release_resource> binding;
+    instance_layout layout {};
+    bool owned_mesh = false;
+};
+
+struct instance_stream {
+    std::unique_ptr<IDirect3DVertexBuffer9, release_resource> buffer;
+    std::array<instance_declaration, k_instance_declaration_cache_size> declarations;
+    std::array<float, k_max_instance_values> values;
+    std::size_t uploaded_values = 0;
+    std::size_t next_declaration = 0;
+};
+
 struct postprocess_draw {
     std::shared_ptr<const std::vector<draw_subscriber>> subscribers;
     std::shared_ptr<postprocess_requests> requests;
@@ -434,6 +488,8 @@ D3DCAPS9 g_caps {};
 bool g_warned_draw_state = false;
 bool g_warned_material = false;
 
+instance_stream g_instance_stream;
+
 std::vector<std::unique_ptr<object_binding>> g_objects;
 std::size_t g_geometry_subscriptions = 0;
 std::size_t g_postprocess_subscriptions = 0;
@@ -447,12 +503,42 @@ bool g_warned_undrawn_replacement = false;
 
 thread_local bool g_in_engine_pass = false;
 thread_local frame_context* g_context = nullptr;
+tw::lua::d3d::profile_observer g_profile_observer;
 thread_local object_context* g_object = nullptr;
 thread_local d3d9::state_scope* g_object_scope = nullptr;
 thread_local d3d9::state_scope* g_material_scope = nullptr;
 thread_local const draw_settings* g_indexed_settings = nullptr;
 std::optional<target_pass> g_target_pass;
 std::uint64_t g_last_token = 0;
+
+profile_scope::profile_scope(profile_operation operation, bool selected) noexcept
+    : m_operation(operation)
+    , m_finished(selected ? g_profile_observer.finished : nullptr)
+{
+    if(m_finished != nullptr) {
+        ::QueryPerformanceCounter(&m_begin);
+    }
+}
+
+profile_scope::~profile_scope() noexcept
+{
+    finish();
+}
+
+void profile_scope::finish() noexcept
+{
+    if(const auto finished = std::exchange(m_finished, nullptr); finished != nullptr) {
+        LARGE_INTEGER end;
+        ::QueryPerformanceCounter(&end);
+        finished(m_operation, end.QuadPart - m_begin.QuadPart);
+    }
+}
+
+bool profile_postprocess_callback() noexcept
+{
+    return g_profile_observer.finished != nullptr && g_context != nullptr && g_context->postprocess != nullptr
+        && g_context->owner == g_profile_observer.owner;
+}
 
 void close_target_pass(frame_context& context) noexcept
 {
@@ -574,6 +660,7 @@ bool read_scene_transforms(IDirect3DDevice9* device, std::span<float, k_scene_tr
 
 void clear_postprocess_queue(postprocess_queue& queue) noexcept
 {
+    const profile_scope timing(profile_operation::queue_cleanup, queue.first != k_no_postprocess_draw);
     for(auto index = queue.first; index != k_no_postprocess_draw; index = g_postprocess_draws[index].next) {
         auto& draw = g_postprocess_draws[index];
         if(draw.replaced_by >= 0 && !draw.replacement_drawn) {
@@ -641,6 +728,7 @@ bool capture_mode_allowed(mesh_capture mode, d3d_pass::mesh_capture_policy polic
 
 captured_mesh capture_mesh(IDirect3DDevice9* device, const d3d9::indexed_draw& draw, d3d_pass::mesh_capture_policy policy) noexcept
 {
+    const profile_scope timing(profile_operation::mesh_capture);
     DWORD fvf = 0;
     if(draw.base_vertex != 0 || draw.vertex_count == 0 || FAILED(device->GetFVF(&fvf))) {
         return {};
@@ -683,6 +771,7 @@ captured_mesh capture_mesh(IDirect3DDevice9* device, const d3d9::indexed_draw& d
 bool queue_postprocess(IDirect3DDevice9* device, const object_context& object, A3d_Channel* geometry, d3d_pass::route_id route,
     const std::shared_ptr<postprocess_requests>& requests = {}, const d3d9::indexed_draw* draw = nullptr, int replacement = -1) noexcept
 {
+    const profile_scope timing(profile_operation::enqueue);
     if(g_postprocess_count == g_postprocess_draws.size()) {
         if(!std::exchange(g_warned_postprocess_limit, true)) {
             log::write(-1, "warning", "tw.dx.object3d_ch:on_postprocess", "effect draw limit reached");
@@ -1202,6 +1291,8 @@ void on_device_bind(IDirect3DDevice9* device, HWND) noexcept
 {
     if(device != g_device) {
         targets::reset();
+        tw::lua::d3d_bake::release_device();
+        g_instance_stream = {};
     }
     g_device = device;
     on_device_ready();
@@ -1230,6 +1321,8 @@ void before_reset() noexcept
     d3d9::set_indexed_draw_wrapper(nullptr);
     g_indexed_settings = nullptr;
     targets::reset();
+    tw::lua::d3d_bake::release_device();
+    g_instance_stream = {};
     g_device_ready = false;
     g_device_changed = true;
     ++g_device_epoch;
@@ -1245,6 +1338,11 @@ void on_device_unbind() noexcept
 
 namespace tw::lua::d3d
 {
+void set_profile_observer(profile_observer observer) noexcept
+{
+    g_profile_observer = observer;
+}
+
 void initialize() noexcept
 {
     if(g_initialized) {
@@ -1289,6 +1387,7 @@ void shutdown() noexcept
     on_device_unbind();
     shader::clear();
     targets::clear();
+    d3d_bake::clear();
 }
 
 bool dispatching() noexcept
@@ -1304,6 +1403,7 @@ void drop_owner(int owner) noexcept
         }
     }
     targets::drop_owner(owner);
+    d3d_bake::drop_owner(owner);
 }
 
 bool is_object(A3d_Channel* channel, int api_version) noexcept
@@ -1427,6 +1527,13 @@ bool has_postprocess_mesh() noexcept
     return mesh.vertices && request != nullptr && capture_mode_allowed(request->capture, mesh.policy);
 }
 
+bool has_overlay_mesh() noexcept
+{
+    const auto& source = *g_context->postprocess;
+    const auto* const request = current_postprocess_request();
+    return source.mesh.vertices && request != nullptr && request->capture == mesh_capture::overlay && source.replaced_by < 0;
+}
+
 void commit_postprocess_request(frame_context& context)
 {
     auto& pending = context.pending_postprocess;
@@ -1454,10 +1561,9 @@ void commit_postprocess_request(frame_context& context)
     }
 }
 
-bool prepare_postprocess_draw(d3d9::state_scope& scope, DWORD fvf) noexcept
+bool prepare_postprocess_draw(d3d9::state_scope& scope) noexcept
 {
     const auto& settings = g_context->pending;
-    scope.fvf(fvf);
     scope.render_state(D3DRS_ZENABLE, D3DZB_TRUE);
     scope.render_state(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
     scope.render_state(D3DRS_ZWRITEENABLE, FALSE);
@@ -1481,6 +1587,170 @@ bool prepare_postprocess_draw(d3d9::state_scope& scope, DWORD fvf) noexcept
     return scope.complete();
 }
 
+bool prepare_captured_draw(d3d9::state_scope& scope, const captured_mesh& mesh) noexcept
+{
+    scope.fvf(mesh.fvf);
+    if(!prepare_postprocess_draw(scope)) {
+        return false;
+    }
+
+    scope.stream_source(0, mesh.vertices.get(), mesh.offset, mesh.stride);
+    scope.indices(mesh.indices.get());
+    return scope.complete();
+}
+
+HRESULT get_instance_declaration(IDirect3DDevice9* device, const instance_layout& layout, bool owned_mesh,
+    IDirect3DVertexDeclaration9*& result) noexcept
+{
+    auto& stream = g_instance_stream;
+    const auto at = std::ranges::find_if(stream.declarations, [&layout, owned_mesh](const auto& entry) {
+        return entry.binding && entry.owned_mesh == owned_mesh && entry.layout == layout;
+    });
+    if(at != stream.declarations.end()) {
+        result = at->binding.get();
+        return D3D_OK;
+    }
+
+    std::array<D3DVERTEXELEMENT9, std::size(k_instance_mesh_elements) + k_instance_field_count + 2> elements;
+    auto out = std::ranges::copy(k_instance_mesh_elements, elements.begin()).out;
+    if(owned_mesh) {
+        *out++ = k_instance_part_position;
+    }
+
+    WORD offset = 0;
+    for(UINT field = 0; field < layout.size(); ++field) {
+        const UINT components = layout[field];
+        if(components == 0) {
+            continue;
+        }
+        *out++ = { 1, offset, k_instance_element_types[components], D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD,
+            static_cast<BYTE>(k_instance_first_texcoord + field) };
+        offset += static_cast<WORD>(components * sizeof(float));
+    }
+    *out = D3DDECL_END();
+
+    const HRESULT created = device->CreateVertexDeclaration(elements.data(), &result);
+    if(SUCCEEDED(created)) {
+        auto& entry = stream.declarations[stream.next_declaration];
+        entry.binding.reset(result);
+        entry.layout = layout;
+        entry.owned_mesh = owned_mesh;
+        stream.next_declaration = (stream.next_declaration + 1) % stream.declarations.size();
+    }
+    return created;
+}
+
+HRESULT prepare_instance_stream(IDirect3DDevice9* device, std::span<const float> values) noexcept
+{
+    auto& stream = g_instance_stream;
+    if(!stream.buffer) {
+        IDirect3DVertexBuffer9* buffer = nullptr;
+        const HRESULT result = device->CreateVertexBuffer(k_max_instance_values * sizeof(float),
+            D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC, 0, D3DPOOL_DEFAULT, &buffer, nullptr);
+        if(FAILED(result)) {
+            return result;
+        }
+        stream.buffer.reset(buffer);
+    }
+
+    const auto bytes = static_cast<UINT>(values.size_bytes());
+    if(stream.uploaded_values == values.size() && std::memcmp(stream.values.data(), values.data(), bytes) == 0) {
+        return D3D_OK;
+    }
+
+    // Reuse the same upload across draws that share instance rows.
+    const profile_scope upload(profile_operation::instance_upload, profile_postprocess_callback());
+    stream.uploaded_values = 0;
+    void* destination = nullptr;
+    const HRESULT locked = stream.buffer->Lock(0, bytes, &destination, D3DLOCK_DISCARD);
+    if(FAILED(locked)) {
+        return locked;
+    }
+    std::memcpy(destination, values.data(), bytes);
+    const HRESULT unlocked = stream.buffer->Unlock();
+    if(FAILED(unlocked)) {
+        stream.buffer.reset();
+        return unlocked;
+    }
+
+    std::memcpy(stream.values.data(), values.data(), bytes);
+    stream.uploaded_values = values.size();
+    return D3D_OK;
+}
+
+bool can_draw_instances(IDirect3DDevice9* device) noexcept
+{
+    return g_caps.MaxStreams >= 2 && D3DSHADER_VERSION_MAJOR(g_caps.VertexShaderVersion) >= 3
+        && !device->GetSoftwareVertexProcessing();
+}
+
+HRESULT submit_instanced_mesh(IDirect3DDevice9* device, IDirect3DVertexBuffer9* vertices, IDirect3DIndexBuffer9* indices,
+    UINT offset, UINT stride, const d3d9::indexed_draw& draw, const UINT* fields, const float* values, UINT count, bool owned_mesh) noexcept
+{
+    if(fields == nullptr || values == nullptr || count == 0 || count > k_max_instances) {
+        return E_INVALIDARG;
+    }
+
+    instance_layout layout;
+    std::copy_n(fields, layout.size(), layout.begin());
+    if(std::ranges::any_of(layout, [](UINT components) { return components > k_instance_field_components; })) {
+        return E_INVALIDARG;
+    }
+    const UINT row_values = std::accumulate(layout.begin(), layout.end(), 0u);
+    const auto instance_stride = static_cast<UINT>(row_values * sizeof(float));
+    if(row_values == 0) {
+        return E_INVALIDARG;
+    }
+    if(instance_stride > g_caps.MaxStreamStride) {
+        return D3DERR_NOTAVAILABLE;
+    }
+
+    const auto epoch = g_device_epoch;
+    const bool profiled = profile_postprocess_callback();
+    IDirect3DVertexDeclaration9* declaration = nullptr;
+    const HRESULT declared = get_instance_declaration(device, layout, owned_mesh, declaration);
+    if(FAILED(declared)) {
+        return declared;
+    }
+
+    const HRESULT ready = prepare_instance_stream(device, { values, row_values * count });
+    if(FAILED(ready)) {
+        return ready;
+    }
+
+    d3d9::state_scope scope(device);
+    profile_scope setup(profile_operation::draw_setup, profiled);
+    scope.vertex_declaration(declaration);
+    if(prepare_postprocess_draw(scope)) {
+        scope.stream_source(0, vertices, offset, stride);
+        scope.indices(indices);
+        scope.stream_source(1, g_instance_stream.buffer.get(), 0, instance_stride);
+        scope.stream_frequency(0, D3DSTREAMSOURCE_INDEXEDDATA | count);
+        scope.stream_frequency(1, D3DSTREAMSOURCE_INSTANCEDATA | 1);
+    }
+    setup.finish();
+
+    HRESULT result = E_FAIL;
+    if(epoch != g_device_epoch || usable_device() != device) {
+        result = D3DERR_DEVICELOST;
+    } else if(scope.complete()) {
+        const profile_scope submission(profile_operation::instance_submit, profiled);
+        g_material_scope = &scope;
+        result = draw.replay(device);
+        g_material_scope = nullptr;
+    }
+
+    const profile_scope restore(profile_operation::draw_restore, profiled);
+    scope.restore();
+    return result;
+}
+
+HRESULT WINAPI draw_baked_primitive(IDirect3DDevice9* device, D3DPRIMITIVETYPE primitive, INT base, UINT min, UINT vertices,
+    UINT start, UINT primitives) noexcept
+{
+    return device->DrawIndexedPrimitive(primitive, base, min, vertices, start, primitives);
+}
+
 d3d9::state_scope& frame_scope() noexcept
 {
     return g_target_pass ? g_target_pass->scope : *g_context->scope;
@@ -1497,6 +1767,11 @@ d3d9::state_scope* scope_for(std::uint64_t token) noexcept
 bool target_access(int owner) noexcept
 {
     return tw::lua::api::tw_dx_access(owner) && tw::lua::registry::find(owner)->api >= tw::lua::k_direct3d_targets_api;
+}
+
+bool mesh_access(int owner) noexcept
+{
+    return tw::lua::api::tw_dx_access(owner) && tw::lua::registry::find(owner)->api >= tw::lua::k_direct3d_mesh_api;
 }
 
 d3d9::state_scope* target_scope(std::uint64_t token) noexcept
@@ -1595,6 +1870,7 @@ int dx_set_postprocess_data(lua_State* lua) noexcept
 
 int dx_postprocess_data(lua_State* lua) noexcept
 {
+    const profile_scope timing(profile_operation::postprocess_data, profile_postprocess_callback());
     if(g_context != nullptr && valid_token(g_context->token) && g_context->postprocess != nullptr) {
         const auto* const request = current_postprocess_request();
         if(request != nullptr && request->data && request->data->value >= 0) {
@@ -1609,6 +1885,7 @@ int dx_postprocess_data(lua_State* lua) noexcept
 
 int dx_captured_world(lua_State* lua) noexcept
 {
+    const profile_scope timing(profile_operation::captured_world, profile_postprocess_callback());
     if(g_context == nullptr || !valid_token(g_context->token) || g_context->postprocess == nullptr) {
         lua_pushnil(lua);
         lua_pushinteger(lua, E_HANDLE);
@@ -1681,6 +1958,7 @@ std::uint64_t tw_dx_begin() noexcept
 void tw_dx_end() noexcept
 {
     if(g_context != nullptr) {
+        const profile_scope timing(profile_operation::callback_cleanup, g_context->token != 0 && profile_postprocess_callback());
         close_callback(*g_context);
     }
 }
@@ -2001,6 +2279,8 @@ HRESULT tw_dx_shader_pair(std::uint64_t token, int vertex_id, int pixel_id, int 
         || registry::find(g_context->owner)->api < k_direct3d_material_api) {
         return E_HANDLE;
     }
+
+    const profile_scope timing(profile_operation::shader_pair, profile_postprocess_callback());
     if(D3DSHADER_VERSION_MAJOR(g_caps.VertexShaderVersion) < 3 || D3DSHADER_VERSION_MAJOR(g_caps.PixelShaderVersion) < 3) {
         return D3DERR_NOTAVAILABLE;
     }
@@ -2085,14 +2365,23 @@ HRESULT tw_dx_draw_effect(std::uint64_t token, const void* vertices, UINT count)
     }
 
     auto* const device = g_context->device;
+    const bool profiled = profile_postprocess_callback();
     d3d9::state_scope scope(device);
-    if(!prepare_postprocess_draw(scope, k_effect_fvf)) {
-        return E_FAIL;
+    profile_scope setup(profile_operation::draw_setup, profiled);
+    scope.fvf(k_effect_fvf);
+    const bool prepared = prepare_postprocess_draw(scope);
+    setup.finish();
+
+    HRESULT result = E_FAIL;
+    if(prepared) {
+        const profile_scope submission(profile_operation::effect_submit, profiled);
+        g_material_scope = &scope;
+        result = draw_up(device, D3DPT_TRIANGLELIST, count / 3, vertices, sizeof(effect_vertex));
+        g_material_scope = nullptr;
     }
 
-    g_material_scope = &scope;
-    const HRESULT result = draw_up(device, D3DPT_TRIANGLELIST, count / 3, vertices, sizeof(effect_vertex));
-    g_material_scope = nullptr;
+    const profile_scope restore(profile_operation::draw_restore, profiled);
+    scope.restore();
     return result;
 }
 
@@ -2126,25 +2415,260 @@ HRESULT tw_dx_draw_captured(std::uint64_t token) noexcept
 
     auto& source = *g_context->postprocess;
     auto* const device = g_context->device;
+    const bool profiled = profile_postprocess_callback();
     d3d9::state_scope scope(device);
-    if(!prepare_postprocess_draw(scope, source.mesh.fvf)) {
-        return E_FAIL;
+    profile_scope setup(profile_operation::draw_setup, profiled);
+    const bool prepared = prepare_captured_draw(scope, source.mesh);
+    setup.finish();
+
+    HRESULT result = E_FAIL;
+    if(prepared) {
+        const profile_scope submission(profile_operation::mesh_submit, profiled);
+        const auto draw = source.mesh.draw;
+        g_material_scope = &scope;
+        result = draw.replay(device);
+        g_material_scope = nullptr;
     }
 
-    scope.stream_source(0, source.mesh.vertices.get(), source.mesh.offset, source.mesh.stride);
-    scope.indices(source.mesh.indices.get());
-    if(!scope.complete()) {
-        return E_FAIL;
+    {
+        const profile_scope restore(profile_operation::draw_restore, profiled);
+        scope.restore();
     }
-
-    const auto draw = source.mesh.draw;
-    g_material_scope = &scope;
-    const HRESULT result = draw.replay(device);
-    g_material_scope = nullptr;
-    scope.restore();
     if(SUCCEEDED(result) && tw_dx_mesh_deferred(token)) {
         source.replacement_drawn = true;
     }
     return result;
+}
+
+HRESULT tw_dx_draw_captured_batch(std::uint64_t token, UINT vertex_first, UINT vertex_count, UINT pixel_first, UINT pixel_count,
+    const float* values, UINT count, UINT* submitted) noexcept
+{
+    constexpr UINT max_instances = 64;
+    constexpr UINT register_values = 4;
+    constexpr auto restore_constants = d3d9::state_scope::constant_restore::always;
+
+    if(submitted == nullptr) {
+        return E_INVALIDARG;
+    }
+    *submitted = 0;
+    if(!valid_token(token) || g_context->postprocess == nullptr || registry::find(g_context->owner)->api < k_direct3d_batch_api) {
+        return E_HANDLE;
+    }
+
+    const auto& source = *g_context->postprocess;
+    if(!has_overlay_mesh()) {
+        return D3DERR_NOTAVAILABLE;
+    }
+
+    const auto valid_instance_range = [](const auto& written, UINT first, UINT count, UINT limit) {
+        if(count == 0) {
+            return true;
+        }
+        if(!valid_shader_range(first, count, limit)) {
+            return false;
+        }
+        for(UINT index = first; index < first + count; ++index) {
+            if(written.test(index)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const auto* material = g_context->pending.material.get();
+    if(material == nullptr || values == nullptr || count == 0 || count > max_instances || (vertex_count == 0 && pixel_count == 0)
+        || !valid_instance_range(material->shaders.vs.written, vertex_first, vertex_count, shader_register_limit(true))
+        || !valid_instance_range(material->shaders.ps.written, pixel_first, pixel_count, k_pixel_registers)
+        || (material->transform_first >= 0
+            && overlaps(vertex_first, vertex_count, static_cast<UINT>(material->transform_first), k_scene_transform_registers))) {
+        return E_INVALIDARG;
+    }
+
+    const UINT vertex_values = vertex_count * register_values;
+    const UINT pixel_values = pixel_count * register_values;
+    const UINT instance_values = vertex_values + pixel_values;
+    auto* const device = g_context->device;
+    const auto epoch = g_device_epoch;
+    const auto draw = source.mesh.draw;
+    const bool profiled = profile_postprocess_callback();
+    d3d9::state_scope scope(device);
+    profile_scope setup(profile_operation::draw_setup, profiled);
+    const bool prepared = prepare_captured_draw(scope, source.mesh);
+    if(prepared) {
+        scope.vertex_constants(vertex_first, { values, vertex_values }, restore_constants);
+        scope.pixel_constants(pixel_first, { values + vertex_values, pixel_values }, restore_constants);
+    }
+    setup.finish();
+
+    HRESULT result = prepared && scope.complete() ? S_OK : E_FAIL;
+    for(UINT instance = 0; SUCCEEDED(result) && instance < count; ++instance) {
+        if(epoch != g_device_epoch || usable_device() != device) {
+            result = D3DERR_DEVICELOST;
+            break;
+        }
+
+        if(instance != 0) {
+            const profile_scope constants(profile_operation::batch_constants, profiled);
+            const auto* const row = values + instance * instance_values;
+            if(vertex_count != 0) {
+                result = device->SetVertexShaderConstantF(vertex_first, row, vertex_count);
+            }
+            if(SUCCEEDED(result) && pixel_count != 0) {
+                result = device->SetPixelShaderConstantF(pixel_first, row + vertex_values, pixel_count);
+            }
+            if(FAILED(result)) {
+                break;
+            }
+        }
+
+        const profile_scope submission(profile_operation::mesh_submit, profiled);
+        g_material_scope = &scope;
+        result = draw.replay(device);
+        g_material_scope = nullptr;
+        if(SUCCEEDED(result)) {
+            ++*submitted;
+        }
+    }
+
+    const profile_scope restore(profile_operation::draw_restore, profiled);
+    scope.restore();
+    return result;
+}
+
+HRESULT tw_dx_copy_mesh(int owner, const char* group, const char* name, int index, int* id) noexcept
+{
+    if(id == nullptr) {
+        return E_INVALIDARG;
+    }
+    *id = 0;
+    if(!mesh_access(owner)) {
+        return E_ACCESSDENIED;
+    }
+
+    auto* const found = engine::channels::find_group(group);
+    auto* const channel = name == nullptr ? engine::channels::find_channel_at(found, index) : engine::channels::find_channel(found, name);
+    if(!engine::channels::is_concrete(channel)) {
+        return E_HANDLE;
+    }
+    return d3d_bake::copy(owner, channel, *id);
+}
+
+HRESULT tw_dx_bake_mesh(int owner, const int* parts, const float* worlds, UINT count, UINT root, int* id) noexcept
+{
+    if(id == nullptr) {
+        return E_INVALIDARG;
+    }
+    *id = 0;
+    if(!mesh_access(owner)) {
+        return E_ACCESSDENIED;
+    }
+    if(parts == nullptr || worlds == nullptr || count == 0 || count > d3d_bake::k_max_parts) {
+        return E_INVALIDARG;
+    }
+
+    return d3d_bake::build(owner, { parts, count }, { worlds, count * k_matrix_values }, root, *id);
+}
+
+int tw_dx_mesh_info(int owner, int id, UINT* counts) noexcept
+{
+    return counts != nullptr && mesh_access(owner) && d3d_bake::info(owner, id, counts[0], counts[1]);
+}
+
+int tw_dx_mesh_release(int owner, int id) noexcept
+{
+    return mesh_access(owner) && d3d_bake::release(owner, id);
+}
+
+HRESULT tw_dx_draw_mesh(std::uint64_t token, int id) noexcept
+{
+    if(!valid_token(token) || g_context->postprocess == nullptr || !mesh_access(g_context->owner)) {
+        return E_HANDLE;
+    }
+    if(g_context->pending.material == nullptr) {
+        return E_INVALIDARG;
+    }
+
+    auto* const device = g_context->device;
+    const auto epoch = g_device_epoch;
+    d3d_bake::buffers mesh {};
+    const HRESULT acquired = d3d_bake::acquire(g_context->owner, id, device, mesh);
+    if(FAILED(acquired)) {
+        return acquired;
+    }
+
+    IDirect3DVertexDeclaration9* declaration = nullptr;
+    const HRESULT ready = d3d_bake::vertex_declaration(device, declaration);
+    if(FAILED(ready)) {
+        return ready;
+    }
+
+    const bool profiled = profile_postprocess_callback();
+    d3d9::state_scope scope(device);
+    profile_scope setup(profile_operation::draw_setup, profiled);
+    scope.vertex_declaration(declaration);
+    if(prepare_postprocess_draw(scope)) {
+        scope.stream_source(0, mesh.vertices, 0, mesh.stride);
+        scope.indices(mesh.indices);
+    }
+    setup.finish();
+
+    HRESULT result = E_FAIL;
+    if(epoch != g_device_epoch || usable_device() != device) {
+        result = D3DERR_DEVICELOST;
+    } else if(scope.complete()) {
+        const profile_scope submission(profile_operation::mesh_submit, profiled);
+        g_material_scope = &scope;
+        result = device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, mesh.vertex_count, 0, mesh.primitive_count);
+        g_material_scope = nullptr;
+    }
+
+    const profile_scope restore(profile_operation::draw_restore, profiled);
+    scope.restore();
+    return result;
+}
+
+HRESULT tw_dx_draw_captured_instanced(std::uint64_t token, const UINT* layout, const float* values, UINT count) noexcept
+{
+    if(!valid_token(token) || g_context->postprocess == nullptr || registry::find(g_context->owner)->api < k_direct3d_instancing_api) {
+        return E_HANDLE;
+    }
+
+    const auto& source = *g_context->postprocess;
+    const auto* const material = g_context->pending.material.get();
+    auto* const device = g_context->device;
+    if(!has_overlay_mesh() || !can_draw_instances(device)) {
+        return D3DERR_NOTAVAILABLE;
+    }
+    if(material == nullptr) {
+        return E_INVALIDARG;
+    }
+
+    const auto& mesh = source.mesh;
+    return submit_instanced_mesh(device, mesh.vertices.get(), mesh.indices.get(), mesh.offset, mesh.stride, mesh.draw,
+        layout, values, count, false);
+}
+
+HRESULT tw_dx_draw_mesh_instanced(std::uint64_t token, int id, const UINT* layout, const float* values, UINT count) noexcept
+{
+    if(!valid_token(token) || g_context->postprocess == nullptr || registry::find(g_context->owner)->api < k_direct3d_instancing_api) {
+        return E_HANDLE;
+    }
+
+    auto* const device = g_context->device;
+    if(g_context->postprocess->replaced_by >= 0 || !can_draw_instances(device)) {
+        return D3DERR_NOTAVAILABLE;
+    }
+    if(g_context->pending.material == nullptr) {
+        return E_INVALIDARG;
+    }
+
+    d3d_bake::buffers mesh {};
+    const HRESULT acquired = d3d_bake::acquire(g_context->owner, id, device, mesh);
+    if(FAILED(acquired)) {
+        return acquired;
+    }
+
+    const d3d9::indexed_draw draw { D3DPT_TRIANGLELIST, 0, 0, mesh.vertex_count, 0, mesh.primitive_count, &draw_baked_primitive };
+    return submit_instanced_mesh(device, mesh.vertices, mesh.indices, 0, mesh.stride, draw, layout, values, count, true);
 }
 } // namespace tw::lua::api
