@@ -334,7 +334,7 @@ struct state_guard {
 // ---------------------------------------------------------------------------------------------
 // Cached GL objects (one context per process; reset if the current context changes). The shader
 // version matches what ImGui's GL3 backend picked for the context: 410 on GL 4.1+, 330 on 3.3+,
-// 130 otherwise. Textures are re-uploaded on every callback; the program/VAO/VBO/name stay.
+// 130 otherwise. The texture storage is reused while its size is unchanged; the program/VAO/VBO/name stay.
 // ---------------------------------------------------------------------------------------------
 struct resources {
     HGLRC context = nullptr;
@@ -343,6 +343,8 @@ struct resources {
     GLuint vertex_buffer = 0;
     GLuint texture = 0;
     GLint texture_uniform = -1;
+    int texture_width = 0;
+    int texture_height = 0;
     int gl_version = 0;
     bool failed = false;
 };
@@ -628,6 +630,12 @@ void paint(ImDrawList* /*draw*/, const ImRect& rect, const tw::ui::backdrop::sty
     const float tint_alpha = std::clamp(material.tint.w, 0.f, 1.f);
     const float sigma = std::max(0.f, material.blur_px * 0.5f);
     const int radius = sigma > 0.01f ? static_cast<int>(std::ceil(sigma * 3.f)) : 0;
+    // The stand reference is CPU-side on purpose, but a full-resolution 3-sigma Gaussian on every
+    // callback made 100-frame UI scenes take tens of seconds. Blur on a coarser grid - the same kind
+    // of reduction the D3D backend gets from its half-resolution chain - and let GL's bilinear
+    // sampling upsample the result. The SDF mask and tint are still computed per full-resolution
+    // pixel, so only the blur is approximate here.
+    const int filter_down = sigma >= 8.f ? 4 : sigma >= 3.f ? 2 : 1;
 
     // ---- capture ----------------------------------------------------------------------------
     bool captured = false;
@@ -638,30 +646,49 @@ void paint(ImDrawList* /*draw*/, const ImRect& rect, const tw::ui::backdrop::sty
     const int rw = rx1 - rx0;
     const int rh = ry1 - ry0;
 
-    g_readback.resize(static_cast<std::size_t>(vw) * static_cast<std::size_t>(vh) * 4);
+    g_readback.resize(static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh) * 4);
     while(::glGetError() != GL_NO_ERROR) {
     }
     gl.bind_buffer(k_pixel_pack_buffer, 0);
     ::glPixelStorei(k_pack_alignment, 1);
     ::glPixelStorei(k_pack_row_length, 0);
-    ::glReadPixels(0, 0, vw, vh, GL_RGBA, GL_UNSIGNED_BYTE, g_readback.data());
+    // Only the region the blur can see, not the whole 1280x800 framebuffer on every callback.
+    ::glReadPixels(rx0, vh - ry1, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, g_readback.data());
     captured = ::glGetError() == GL_NO_ERROR;
 
+    const int blur_w = (rw + filter_down - 1) / filter_down;
+    const int blur_h = (rh + filter_down - 1) / filter_down;
     if(captured) {
-        // glReadPixels rows are bottom-up; the blur works top-down like the screen.
-        g_source.resize(static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh) * 3);
-        for(int y = 0; y < rh; ++y) {
-            const int screen_y = ry0 + y;
-            const unsigned char* row = g_readback.data() + (static_cast<std::size_t>(vh - 1 - screen_y) * vw + rx0) * 4;
-            float* out = g_source.data() + static_cast<std::size_t>(y) * rw * 3;
-            for(int x = 0; x < rw; ++x) {
-                out[static_cast<std::size_t>(x) * 3 + 0] = static_cast<float>(row[x * 4 + 0]);
-                out[static_cast<std::size_t>(x) * 3 + 1] = static_cast<float>(row[x * 4 + 1]);
-                out[static_cast<std::size_t>(x) * 3 + 2] = static_cast<float>(row[x * 4 + 2]);
+        // glReadPixels rows are bottom-up; the blur works top-down like the screen. Box-filter the
+        // full-resolution region down to the blur grid in the same pass.
+        g_source.assign(static_cast<std::size_t>(blur_w) * static_cast<std::size_t>(blur_h) * 3, 0.f);
+        for(int by = 0; by < blur_h; ++by) {
+            const int fy0 = by * filter_down;
+            const int fy1 = std::min(rh, fy0 + filter_down);
+            for(int bx = 0; bx < blur_w; ++bx) {
+                const int fx0 = bx * filter_down;
+                const int fx1 = std::min(rw, fx0 + filter_down);
+                float r = 0.f;
+                float g = 0.f;
+                float b = 0.f;
+                for(int y = fy0; y < fy1; ++y) {
+                    const unsigned char* row = g_readback.data() + static_cast<std::size_t>(rh - 1 - y) * rw * 4;
+                    for(int x = fx0; x < fx1; ++x) {
+                        r += static_cast<float>(row[x * 4 + 0]);
+                        g += static_cast<float>(row[x * 4 + 1]);
+                        b += static_cast<float>(row[x * 4 + 2]);
+                    }
+                }
+                const float count = static_cast<float>((fy1 - fy0) * (fx1 - fx0));
+                float* out = g_source.data() + (static_cast<std::size_t>(by) * blur_w + bx) * 3;
+                out[0] = r / count;
+                out[1] = g / count;
+                out[2] = b / count;
             }
         }
 
-        blur_region(rw, rh, sigma, radius);
+        const int blur_radius = filter_down == 1 ? radius : std::max(1, (radius + filter_down - 1) / filter_down);
+        blur_region(blur_w, blur_h, sigma / static_cast<float>(filter_down), blur_radius);
     }
 
     // Rounded-SDF mask + tint composite into texture RGBA. When capture failed the same loop leaves
@@ -686,10 +713,31 @@ void paint(ImDrawList* /*draw*/, const ImRect& rect, const tw::ui::backdrop::sty
             float g = tint_g;
             float b = tint_b;
             if(captured) {
-                const float* backdrop = g_blurred.data() + (static_cast<std::size_t>(local_y) * rw + (screen_x - rx0)) * 3;
-                r = backdrop[0] * background_weight + tint_r * tint_alpha;
-                g = backdrop[1] * background_weight + tint_g * tint_alpha;
-                b = backdrop[2] * background_weight + tint_b * tint_alpha;
+                // Bilinear upsample from the blur grid. Coarser grids land at pixel centres, so the
+                // half-pixel subtraction keeps the same edge behaviour as the full-resolution path.
+                const float bx = std::clamp((static_cast<float>(screen_x - rx0) + 0.5f) / filter_down - 0.5f,
+                    0.f,
+                    static_cast<float>(blur_w - 1));
+                const float by = std::clamp((static_cast<float>(local_y) + 0.5f) / filter_down - 0.5f,
+                    0.f,
+                    static_cast<float>(blur_h - 1));
+                const int bx0 = static_cast<int>(bx);
+                const int by0 = static_cast<int>(by);
+                const int bx1 = std::min(bx0 + 1, blur_w - 1);
+                const int by1 = std::min(by0 + 1, blur_h - 1);
+                const float tx = bx - static_cast<float>(bx0);
+                const float ty = by - static_cast<float>(by0);
+                const float* p00 = g_blurred.data() + (static_cast<std::size_t>(by0) * blur_w + bx0) * 3;
+                const float* p10 = g_blurred.data() + (static_cast<std::size_t>(by0) * blur_w + bx1) * 3;
+                const float* p01 = g_blurred.data() + (static_cast<std::size_t>(by1) * blur_w + bx0) * 3;
+                const float* p11 = g_blurred.data() + (static_cast<std::size_t>(by1) * blur_w + bx1) * 3;
+                const float w00 = (1.f - tx) * (1.f - ty);
+                const float w10 = tx * (1.f - ty);
+                const float w01 = (1.f - tx) * ty;
+                const float w11 = tx * ty;
+                r = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) * background_weight + tint_r * tint_alpha;
+                g = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) * background_weight + tint_g * tint_alpha;
+                b = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) * background_weight + tint_b * tint_alpha;
             }
 
             unsigned char* out = g_tex_rgba.data() + (static_cast<std::size_t>(y) * width + x) * 4;
@@ -706,7 +754,14 @@ void paint(ImDrawList* /*draw*/, const ImRect& rect, const tw::ui::backdrop::sty
     gl.bind_buffer(k_pixel_unpack_buffer, 0);
     ::glPixelStorei(k_unpack_alignment, 1);
     ::glPixelStorei(k_unpack_row_length, 0);
-    ::glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(k_rgba8), width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_tex_rgba.data());
+    if(g_resources.texture_width != width || g_resources.texture_height != height) {
+        ::glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(k_rgba8), width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_tex_rgba.data());
+        g_resources.texture_width = width;
+        g_resources.texture_height = height;
+    }
+    else {
+        ::glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, g_tex_rgba.data());
+    }
 
     // ---- draw one textured quad over the captured region ------------------------------------
     ::glEnable(GL_BLEND);

@@ -35,6 +35,16 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
         "configure again.")
 endif()
 
+# The cache-deletion path above can also leave the build type at CMake's Debug fallback rather than
+# empty; the Release preset's directory name then lies about the binary. Catch that too instead of
+# building a slower plugin and a 20-second-per-scene smoke stand without a word.
+if(NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND CMAKE_BINARY_DIR MATCHES "x86-release$")
+    message(FATAL_ERROR
+        "This directory is called x86-release but CMAKE_BUILD_TYPE is Debug. CMake reset the cache "
+        "after the compiler path changed. Run `cmake --preset x86-release` again (or delete the "
+        "build directory and configure from the preset).")
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

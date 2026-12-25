@@ -1320,3 +1320,78 @@ float nav_height() const noexcept;          // horizontal strip height; 0 for ve
   проверка `Cancel`/X/Copy кликами в стенде и полный ручной чек-лист в игре; lifecycle при
   закрытии меню/исчезновении скрипта (prompt должен отменяться, не зависать) — проверить и
   при необходимости добавить явный `cancel` при уходе со страницы.
+
+---
+
+## 15. Hotfix 25.12.2026: стекло ломало поток ImGui; скорость стенда
+
+### 15.1 Release AV и пустое окно с blur — DrawPrimitiveUP обнуляет stream 0
+
+Симптомы из игры: в Release при открытии оверлея — `ACCESS_VIOLATION` в `amdxn32.dll` (чтение
+`0x00DB2000`); в Debug — окно с размытым фоном, но без какого-либо контента, курсор проходит
+сквозь. Причина найдена и подтверждена D3D9-пробой:
+
+- `overlay_glass` рисует blur-квады, composite и fixed-fallback через
+  `IDirect3DDevice9::DrawPrimitiveUP`.
+- **`DrawPrimitiveUP` после успешного вызова сбрасывает stream 0 в null (offset=0, stride=0).**
+  Это документированное/наблюдаемое поведение runtime: проба `Temp/drawprimitiveup_probe.cxx`
+  показала `DrawPrimitiveUP hr=S_OK`, затем `GetStreamSource(0)` → `vb=null, stride=0`;
+  следующий `DrawIndexedPrimitive` с этим состоянием падает с `0xC0000005` (тот же
+  access violation), а после `SetStreamSource(0, saved_vb, offset, stride)` и восстановления
+  vertex declaration — снова `S_OK`.
+- `ImGui_ImplDX9_RenderDrawData` выставляет stream source/indices/FVF **один раз** в начале
+  кадра и не переустанавливает их перед каждой командой. Первый же backdrop-callback внутри
+  draw list обнулял stream, поэтому все последующие команды ImGui (текст, контролы, курсор)
+  рисовались с пустым stream: в Debug — ничего, в Release — падение в драйвере AMD.
+- **Исправление (`framework/overlay_glass.cxx`):** добавлен
+  `prepare_draw_primitive_up(state_scope&)` → `scope.stream_source(0, nullptr, 0, 0)`; вызывается
+  перед **каждым** `DrawPrimitiveUP`: обе blur-проходки (`capture_backdrop`), `composite_pass`,
+  `paint_fixed_solid`. `state_scope` сохраняет stream 0 (и vertex declaration/FVF) и его
+  деструктор возвращает ImGui его stream source. Других `DrawPrimitiveUP` в UI-пути нет;
+  `lua_d3d::draw_up` уже имел такой же save/restore.
+- Это объясняет и «в Debug не вылетает»: у драйвера/оптимизации разное поведение при
+  `DrawIndexedPrimitive` с null stream; пустой контент — общий симптом.
+
+### 15.2 Почему сцены стенда шли по 20–30 секунд
+
+Не алгоритм blur сам по себе: в `TweakerPlugin/build/x86-release/CMakeCache.txt` оказался
+`CMAKE_BUILD_TYPE:STRING=Debug`. При смене пути компилятора CMake удалил cache и пересоздал его
+без preset'а (это ровно тот сценарий, о котором предупреждает комментарий в `CMakeLists.txt`);
+`--build --preset x86-release` затем собирал `/Od /RTC1`-бинарник в каталоге с именем release.
+`menu-settings` шёл 3.4 с, `player-rows` — 93 с, полный прогон — минуты. После повторного
+`cmake --preset x86-release` (`CMAKE_BUILD_TYPE:STRING=Release`) и пересборки:
+
+| сцена | было (Debug-конфиг) | стало (Release) |
+|---|---|---|
+| `menu-skins` | 27.4 с | 0.68 с |
+| `player-rows` | 92.7 с | 1.41 с |
+| `glass-window` | 7.4 с | 1.04 с |
+| `approval-modal` | 9.1 с | 1.39 с |
+| полный прогон 54 сцен | — | **23.1 с** |
+
+В `CMakeLists.txt` добавлен явный guard: каталог `x86-release` с `CMAKE_BUILD_TYPE=Debug`
+теперь останавливает configure с инструкцией перезапустить `cmake --preset x86-release`.
+(Пустой build type уже ловил прежний guard; Debug-после-сброса — не ловил.)
+
+### 15.3 Дополнительно: GL-референс blur в стенде
+
+`smoke/gl_backdrop.cxx` читал `glReadPixels` всего 1280×800 и считал полный 3σ-Gaussian на
+полном разрешении на каждый callback. Теперь: readback только области захвата; box-downsample
+до сетки blur (`sigma >= 8` → 4×, `>=3` → 2×), билинейный upsample результата; SDF-маска и tint
+по-прежнему считаются на каждом полноразмерном пикселе; storage текстуры переиспользуется через
+`glTexSubImage2D`. В Release это ≈7–11 мс на callback; в сочетании с исправленным build type
+полный прогон — 23 с. Относительно предыдущего baseline: **140 снимков identical, 28 glass-сцен
+изменились** (только они и зависят от blur; не-glass сцены не тронуты), 0 failed. Новый
+эталон — `Temp/ui-hotfix-full-clean` (54 сцены / 168 PNG).
+
+### 15.4 Проверка и что осталось
+
+- Собраны **Release** (`build/x86-release`, `CMAKE_BUILD_TYPE=Release`) и **Debug**
+  (`build/x86-debug`) `TweakerPlugin.dll`; smoke — Release.
+- Полный smoke после фикса: **54 сцены / 168 PNG, 0 failed**, повтор — **168 identical**.
+- D3D9-пробы: `Temp/drawprimitiveup_probe.cxx` (воспроизводит AV при null stream и S_OK после
+  восстановления stream+declaration). Runtime-проверка на живом устройстве D3D9 проводилась
+  только пробой; **в игре** владельцу нужно скопировать новый DLL и открыть оверлей (Release и
+  Debug), проверить blur/меню/попапы/alt-tab. Автодеплой DLL не делал.
+- Дополнительно: `gl_backdrop` изменил эталоны glass-сцен (см. §15.3) — это ожидаемо; при
+  сравнении со старым baseline смотреть только 28 glass-сцен.

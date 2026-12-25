@@ -539,6 +539,16 @@ void draw_quad(IDirect3DDevice9* device, const std::array<backdrop_vertex, 6>& q
     device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, quad.data(), sizeof(backdrop_vertex));
 }
 
+// DrawPrimitiveUP leaves stream 0 unbound (and its stride zero) after the draw, even on success. ImGui
+// sets its own vertex stream once in ImGui_ImplDX9_RenderDrawData and does not rebind it before each
+// command, so an unguarded DrawPrimitiveUP here empties the rest of the overlay: text and controls
+// vanish in Debug and the AMD D3D9 driver faults in Release. Recording stream 0 in the pass's scope
+// before every UP draw makes restore() put ImGui's vertex buffer back when the callback returns.
+void prepare_draw_primitive_up(state_scope& scope) noexcept
+{
+    scope.stream_source(0, nullptr, 0, 0);
+}
+
 // The capture + blur half of one backdrop. Everything drawn here goes through one state_scope, which
 // restores render targets, depth, viewport and scissor before it returns - the composite opens its
 // own scope against whatever it put back.
@@ -664,6 +674,7 @@ bool capture_backdrop(IDirect3DDevice9* device,
             scope.render_target(0, g_pool.blur_a.surface);
             scope.viewport(pass_viewport);
             scope.texture(0, g_pool.capture.texture);
+            prepare_draw_primitive_up(scope);
             const float horizontal_step[4] { step_u, 0.f, 0.f, 0.f };
             scope.pixel_constants(0, std::span<const float>(horizontal_step, 4));
 
@@ -680,6 +691,7 @@ bool capture_backdrop(IDirect3DDevice9* device,
                 scope.render_target(0, g_pool.blur_b.surface);
                 scope.viewport(pass_viewport);
                 scope.texture(0, g_pool.blur_a.texture);
+                prepare_draw_primitive_up(scope);
                 const float vertical_step[4] { 0.f, step_v, 0.f, 0.f };
                 scope.pixel_constants(0, std::span<const float>(vertical_step, 4));
 
@@ -739,6 +751,7 @@ bool composite_pass(IDirect3DDevice9* device, const composite_input& input) noex
         scope.pixel_constants(1, std::span<const float>(tint, 4));
         scope.pixel_constants(2, std::span<const float>(parameters, 4));
         scope.texture(0, input.use_texture ? input.texture : nullptr);
+        prepare_draw_primitive_up(scope);
 
         if(scope.complete()) {
             std::array<backdrop_vertex, 6> quad {};
@@ -820,6 +833,7 @@ bool paint_fixed_solid(IDirect3DDevice9* device,
         scope.pixel_shader(nullptr);
         scope.fvf(k_solid_fvf);
         scope.texture(0, nullptr);
+        prepare_draw_primitive_up(scope);
 
         scope.stage_state(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
         scope.stage_state(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);

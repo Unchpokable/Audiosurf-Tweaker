@@ -983,3 +983,5 @@ build\x86-release\bin\tweaker_ui_smoke.exe --compare <до> <после> [--diff
 | Попап сразу закрывается после открытия | Открывающий клик попал в закрытие (пропуск кадра встроен); `close()` в том же кадре |
 | Попап ловит клики во время исчезновения | После закрытия должен стоять `NoInputs` |
 | Кнопки «мёртвые» / чужой hit-test | Коллизия `id`; забытый `PushID`/`PopID`; выключено через `set_enabled` или `BeginDisabled` |
+| После glass-backdrop пропал весь контент ImGui (виден только blur) / Release AV в драйвере | `DrawPrimitiveUP` обнуляет stream 0; каждый UP-вызов внутри callback обязан пройти через `state_scope.stream_source(0, nullptr, 0, 0)` до draw (см. `overlay_glass::prepare_draw_primitive_up`) |
+| Сцены стенда вдруг идут по 20–30 с | Проверить `CMAKE_BUILD_TYPE` в `build/x86-release/CMakeCache.txt`: это должен быть **Release**; после сброса кэша CMake мог оставить Debug. Перезапустить `cmake --preset x86-release`; в `CMakeLists.txt` теперь есть guard |
