@@ -59,6 +59,7 @@ draw_primitive_fn o_draw_primitive = nullptr;
 tw::framework::d3d9::draw_indexed_fn o_draw_indexed_primitive = nullptr;
 
 tw::framework::d3d9::ui_plugin_draw_fn g_ui_draw = nullptr;
+tw::framework::d3d9::present_observer_fn g_present_observer = nullptr;
 tw::framework::d3d9::draw_intercept_fn g_draw_intercept = nullptr;
 thread_local tw::framework::d3d9::indexed_draw_wrapper_fn g_indexed_draw_wrapper = nullptr;
 
@@ -126,6 +127,7 @@ bool g_logged_present_path = false;
 // IDirect3DDevice9::Present in terms of the swap chain's, and both are detoured here - without this
 // a nested call would draw the overlay a second time, which is precisely the defect being fixed.
 bool g_in_present = false;
+bool g_observing_present = false;
 
 // The two facts about the bound device that a *different* thread needs to read.
 //
@@ -549,13 +551,33 @@ void on_present(LPDIRECT3DDEVICE9 p_device)
     draw_overlay_frame(p_device, overlay_scene::own);
 }
 
+long observe_present(tw::framework::d3d9::present_observer_fn observer, auto&& present)
+{
+    if(observer == nullptr || g_observing_present) [[likely]] {
+        return present();
+    }
+
+    LARGE_INTEGER begin {};
+    LARGE_INTEGER end {};
+    g_observing_present = true;
+    ::QueryPerformanceCounter(&begin);
+    const long result = present();
+    ::QueryPerformanceCounter(&end);
+    g_observing_present = false;
+    observer(begin.QuadPart, end.QuadPart, result);
+    return result;
+}
+
 long __stdcall hk_present(LPDIRECT3DDEVICE9 p_device, const RECT* source, const RECT* dest, HWND dest_window, const RGNDATA* dirty)
 {
     on_present(p_device);
 
-    g_in_present = true;
-    const long result = o_present(p_device, source, dest, dest_window, dirty);
-    g_in_present = false;
+    const bool nested = std::exchange(g_in_present, true);
+    const auto observer = !nested && p_device == g_bound_device ? g_present_observer : nullptr;
+    const long result = observe_present(observer, [&] {
+        return o_present(p_device, source, dest, dest_window, dirty);
+    });
+    g_in_present = nested;
 
     return result;
 }
@@ -570,15 +592,21 @@ long __stdcall hk_swap_chain_present(IDirect3DSwapChain9* p_swap_chain,
     // Skipped when this is the runtime's own implementation of the device Present we already handled
     // - see g_in_present. GetDevice costs an AddRef/Release pair once per frame, which is why the
     // device hook above does not go through here.
-    if(!g_in_present) {
-        LPDIRECT3DDEVICE9 device = nullptr;
-        if(SUCCEEDED(p_swap_chain->GetDevice(&device)) && device != nullptr) {
-            on_present(device);
-            device->Release();
-        }
+    if(g_in_present) {
+        return o_swap_chain_present(p_swap_chain, source, dest, dest_window, dirty, flags);
     }
 
-    return o_swap_chain_present(p_swap_chain, source, dest, dest_window, dirty, flags);
+    tw::framework::d3d9::present_observer_fn observer = nullptr;
+    LPDIRECT3DDEVICE9 device = nullptr;
+    if(SUCCEEDED(p_swap_chain->GetDevice(&device)) && device != nullptr) {
+        on_present(device);
+        observer = device == g_bound_device ? g_present_observer : nullptr;
+        device->Release();
+    }
+
+    return observe_present(observer, [&] {
+        return o_swap_chain_present(p_swap_chain, source, dest, dest_window, dirty, flags);
+    });
 }
 
 // Hot path, three of them. Everything below runs per SetTexture / per draw call, i.e. hundreds to
@@ -909,6 +937,11 @@ void attach_device_reset_listener(device_reset_listener_fn pre, device_reset_lis
 void detach_device_reset_listener(device_reset_listener_fn pre, device_reset_listener_fn post)
 {
     std::erase(g_reset_listeners, std::pair { pre, post });
+}
+
+void set_present_observer(present_observer_fn observer) noexcept
+{
+    g_present_observer = observer;
 }
 
 void attach_device_bind_listener(device_bind_fn on_bind, device_unbind_fn on_unbind)

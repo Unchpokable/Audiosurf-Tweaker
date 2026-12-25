@@ -1,5 +1,5 @@
 ---@meta
--- The Audiosurf Tweaker scripting API (tw.*), for Lua Language Server. API 10.
+-- The Audiosurf Tweaker scripting API (tw.*), for Lua Language Server. API 11.
 --
 -- Generated from Docs/scripting/api.json and Docs/scripting/api-reference.md; do not edit.
 -- In a project made by `twllink --new` this is already wired up (.luarc.json). Elsewhere, add the
@@ -58,6 +58,9 @@ function ButtonHandle:show(on) end
 ---`control:tooltip(text)` → control
 ---@return tw.ButtonHandle
 function ButtonHandle:tooltip(text) end
+
+---@class tw.CapturedBatch
+local CapturedBatch = {}
 
 ---@class tw.ChoiceHandle
 local ChoiceHandle = {}
@@ -302,6 +305,9 @@ function GroupHandle:toggle(opts) end
 ---@return tw.GroupHandle
 function GroupHandle:tooltip(text) end
 
+---@class tw.InstanceBatch
+local InstanceBatch = {}
+
 ---@class tw.ListHandle
 local ListHandle = {}
 
@@ -393,6 +399,20 @@ function MatrixHandle:set(first, ...) end
 ---
 ---`handle:valid()` → boolean
 function MatrixHandle:valid() end
+
+---@class tw.Mesh
+local Mesh = {}
+
+---API 11. Returns `{ vertices = integer, triangles = integer }` for a live mesh, or nil after release.
+---
+---`mesh:info()` → table or nil
+function Mesh:info() end
+
+---API 11. Frees this script's mesh. The first call returns true and subsequent calls return false.
+---Unloading the script releases its remaining meshes.
+---
+---`mesh:release()` → boolean
+function Mesh:release() end
 
 ---@class tw.MuteHandle
 local MuteHandle = {}
@@ -589,6 +609,24 @@ function StateStack:diffuse() end
 ---`state:draw_captured()` → HRESULT
 function StateStack:draw_captured() end
 
+---API 11, inside `object:on_postprocess`. Select a shader pair and pass a batch made by
+---`tw.dx.prepare_captured_batch()`. Requires a successful `capture_mesh("overlay")` by this script and
+---a source draw still owned by the game. Batch registers must fit the device limits and stay clear of
+---constants supplied by the shader pair, including its transform range.
+---
+---`state:draw_captured_batch(batch)` → HRESULT, submitted
+---@param batch tw.CapturedBatch
+function StateStack:draw_captured_batch(batch) end
+
+---API 11, inside `object:on_postprocess`. Select a shader pair and pass an `InstanceBatch`. Requires a
+---successful `capture_mesh("overlay")` requested by this script for the current source draw. The stock
+---draw must remain owned by the game. The captured mesh supplies `POSITION0`, `NORMAL0` and
+---`TEXCOORD0` (UV0). Instance values arrive at the vertex shader inputs specified by the batch layout.
+---
+---`state:draw_captured_instanced(batch)` → HRESULT
+---@param batch tw.InstanceBatch
+function StateStack:draw_captured_instanced(batch) end
+
 ---API 10, inside `object:on_postprocess`. Draws the whole `tw.dx.structs.effect_vertices` array as a
 ---non-empty triangle list. Select a shader pair first. The call submits immediately with depth testing
 ---and read-only depth, then restores the device state. It defaults to straight alpha blending, no
@@ -606,6 +644,26 @@ function StateStack:draw_effect(vertices) end
 ---
 ---`state:draw_fullscreen()` → HRESULT
 function StateStack:draw_fullscreen() end
+
+---API 11, inside `object:on_postprocess`. Select a shader pair with `state:shader_pair()` first. This
+---submits the mesh as an indexed triangle list at the callback's existing destination with read-only
+---scene depth by default. As with other postprocess draws, the optional `transforms` range receives
+---the triggering draw's World, View and Projection. For a baked mesh, select the callback of the root
+---part or supply your own transforms.
+---
+---`state:draw_mesh(mesh)` → HRESULT
+---@param mesh tw.Mesh
+function StateStack:draw_mesh(mesh) end
+
+---API 11, inside `object:on_postprocess`. Draws a script-owned `Mesh` and an `InstanceBatch` after
+---selecting a shader pair. The mesh supplies the same vertex inputs as `draw_mesh`, including original
+---part-local position in `TEXCOORD1`. Use the callback of your root part for automatic scene
+---transforms, or supply your own transforms in the shader pair.
+---
+---`state:draw_mesh_instanced(mesh, batch)` → HRESULT
+---@param mesh tw.Mesh
+---@param batch tw.InstanceBatch
+function StateStack:draw_mesh_instanced(mesh, batch) end
 
 ---Draws a triangle list or strip from a `tw.dx.structs.vertices` array after `state:diffuse()`.
 ---`count` is the number of primitives. Returns a signed HRESULT and restores stream 0.
@@ -931,11 +989,12 @@ tw = {}
 ---`tw.alpha(colour, a)` → colour
 function tw.alpha(colour, a) end
 
----The current version is `10`. API 10 adds object blend and depth state overrides, per-geometry
----callbacks and render pass context. API 9 adds HLSL jobs and shader bindings. API 8 adds mip
----filtering, anisotropy limits and ImportObject draw channels. API 7 adds individual object draw
----callbacks. API 6 adds [`tw.dx`](#twdx). API 5 adds approval for scripts that declare `@requires
----direct3d`. API 4 added [`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed) and
+---The current version is `11`. API 11 adds batched repeats of captured meshes. API 10 adds object
+---blend and depth state overrides, per-geometry callbacks and render pass context. API 9 adds HLSL
+---jobs and shader bindings. API 8 adds mip filtering, anisotropy limits and ImportObject draw
+---channels. API 7 adds individual object draw callbacks. API 6 adds [`tw.dx`](#twdx). API 5 adds
+---approval for scripts that declare `@requires direct3d`. API 4 added
+---[`tw.hud.polyline`](#twhudpolylinexs-ys-colour-thickness-closed) and
 ---[`tw.hud.gradient_polyline`](#twhudgradient_polylinexs-ys-colours-thickness-closed). API 3 added
 ---[menu tabs](#menu-tabs) and [storage](#storage). A script can use it to adapt to an older Tweaker. A
 ---script built with `twllink` also records the version it was written against in its header (`--
@@ -1200,6 +1259,19 @@ function tw.vector_ch(group, name) end
 ---`tw.warn(message)`
 function tw.warn(msg) end
 
+---API 11. Combines 1 to 24 parts supplied as `{ mesh = mesh, world = matrix }`. Each matrix is a flat
+---16-number, row-major affine transform into the same coordinate space. `root` is a one-based index
+---into `parts`, with a default of 1. The result uses the root part's local space. The plugin
+---transforms positions and normals, rebases indices, and keeps each vertex's original part-local
+---position as a shader attribute. The result owns a separate copy. The input handles can be released
+---immediately after this call.
+---
+---`tw.dx.bake_mesh(parts, root)` → Mesh or nil, HRESULT
+---@param parts { mesh: tw.Mesh, world: number[] }[]
+---@param root integer|nil
+---@return tw.Mesh
+function tw.dx.bake_mesh(parts, root) end
+
 ---API 9. Starts background HLSL compilation with entry point `main`. Set `options.profile` to
 ---`"ps_3_0"`, `"vs_3_0"`, or `"ps_2_0"`. Source is limited to 1 MiB. Keep shader definitions in a
 ---single source file or string. Lua shaders have no `#include` resolver. Each script can retain eight
@@ -1226,6 +1298,18 @@ function tw.dx.compile_shader_file(name, options) end
 ---
 ---`tw.dx.constants`
 tw.dx.constants = { ADDRESSU = 1, ADDRESSV = 2, ADDRESS_CLAMP = 3, ALPHABLENDENABLE = 27, ALPHATESTENABLE = 15, BLENDOP = 171, BLENDOP_ADD = 1, BLENDOP_MAX = 5, BLENDOP_MIN = 4, BLENDOP_REVSUBTRACT = 3, BLENDOP_SUBTRACT = 2, BLEND_DESTALPHA = 7, BLEND_DESTCOLOR = 9, BLEND_INVDESTALPHA = 8, BLEND_INVDESTCOLOR = 10, BLEND_INVSRCALPHA = 6, BLEND_INVSRCCOLOR = 4, BLEND_ONE = 2, BLEND_SRCALPHA = 5, BLEND_SRCALPHASAT = 11, BLEND_SRCCOLOR = 3, BLEND_ZERO = 1, COLORWRITEENABLE = 168, COLORWRITE_RGBA = 15, CULLMODE = 22, CULL_CCW = 3, CULL_CW = 2, CULL_NONE = 1, DESTBLEND = 20, FILLMODE = 8, FILL_SOLID = 3, FILL_WIREFRAME = 2, FILTER_ANISOTROPIC = 3, FILTER_LINEAR = 2, FILTER_NONE = 0, FILTER_POINT = 1, FMT_A8R8G8B8 = 21, FMT_X8R8G8B8 = 22, FOGENABLE = 28, MAGFILTER = 5, MAXANISOTROPY = 10, MINFILTER = 6, MIPFILTER = 7, MULTISAMPLEANTIALIAS = 161, SCISSORTESTENABLE = 174, SRCBLEND = 19, STENCILENABLE = 52, TA_DIFFUSE = 0, TA_TEXTURE = 2, TOP_DISABLE = 1, TOP_MODULATE = 4, TOP_MODULATE2X = 5, TOP_SUBTRACT = 10, TRANSFORM_PROJECTION = 3, TRANSFORM_VIEW = 2, TRANSFORM_WORLD = 256, TRIANGLELIST = 4, TRIANGLESTRIP = 5, ZB_FALSE = 0, ZB_TRUE = 1, ZENABLE = 7, ZWRITEENABLE = 14 }
+
+---API 11. Copies CPU-side geometry from a loaded `3D ObjectData` channel. Pass the geometry channel
+---returned by `state:geometry()` or obtained from the graph. Use the numeric channel index when names
+---repeat. Call this from an approved Direct3D script on demand while the group is loaded. It keeps
+---positions, normals, UV0 and 16-bit triangle indices. If the source has no UV set, UV0 is zero. It
+---copies geometry only. Set up shaders and materials separately.
+---
+---`tw.dx.copy_mesh(group, name_or_index)` → Mesh or nil, HRESULT
+---@param group string
+---@param name_or_index string|integer
+---@return tw.Mesh
+function tw.dx.copy_mesh(group, name_or_index) end
 
 ---API 10. Declares a script-owned, sampleable 2D color target. Use `{width = 320, height = 180}` for
 ---absolute pixels or `{scale = 50}` for a percentage from 1 to 100 of the current render target's
@@ -1256,6 +1340,34 @@ function tw.dx.object3d_ch(group, name_or_index) end
 ---`tw.dx.on_frame(fn)`
 ---@param fn fun(device: any, state: tw.StateStack)
 function tw.dx.on_frame(fn) end
+
+---API 11. Packs constants for 1 to 64 repeats of a captured mesh. Supply `layout.vertex`,
+---`layout.pixel`, or both. Each stage specifies its first register and the number of consecutive
+---float4 registers, for example `{ first = 12, registers = 1 }`. Put the vertex values first and then
+---the pixel values for each instance in one flat table. The function copies the required values in
+---order. You can reuse the resulting script-owned batch across callbacks and frames. It holds
+---constants and layout only.
+---
+---`tw.dx.prepare_captured_batch(count, layout, values)` → CapturedBatch
+---@param count integer
+---@param layout { vertex: { first: integer, registers: integer }?, pixel: { first: integer, registers: integer }? }
+---@param values number[]
+---@return tw.CapturedBatch
+function tw.dx.prepare_captured_batch(count, layout, values) end
+
+---API 11. Packs 1 to 256 copies for one hardware-instanced draw. `layout` maps vertex shader
+---`TEXCOORD` indices 3 through 7 to widths of 1 through 4 floats. For example `{ [3] = 3, [5] = 4 }`
+---packs a `float3 TEXCOORD3` and a `float4 TEXCOORD5` in each instance row. Supply one flat table with
+---exactly `count` rows. Within each row, put fields in ascending semantic order. Skipped semantics
+---take no space. Every value must be finite and fit in a float32. The function copies the data. A
+---script can reuse its batch across draws and frames while keeping a reference to the handle.
+---
+---`tw.dx.prepare_instances(count, layout, values)` → InstanceBatch
+---@param count integer
+---@param layout table<integer, integer>
+---@param values number[]
+---@return tw.InstanceBatch
+function tw.dx.prepare_instances(count, layout, values) end
 
 ---FFI constructors for the views and vertex data used by this API.
 ---

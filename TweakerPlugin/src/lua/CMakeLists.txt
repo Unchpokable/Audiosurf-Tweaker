@@ -8,6 +8,7 @@ target_link_libraries(TweakerPlugin PRIVATE bcrypt)
 target_sources(TweakerPlugin PRIVATE
     lua_host.cxx
     lua_d3d.cxx
+    lua_d3d_bake.cxx
     lua_d3d_pass.cxx
     lua_d3d_target.cxx
     lua_shader.cxx
@@ -17,6 +18,8 @@ target_sources(TweakerPlugin PRIVATE
     lua_registry.cxx
     lua_script.cxx
     lua_sched.cxx
+    lua_profiler.cxx
+    lua_profiler_ui.cxx
     lua_tabs.cxx
     lua_storage.cxx
     lua_diag.cxx

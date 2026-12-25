@@ -12,6 +12,7 @@ target_sources(TweakerPlugin PRIVATE
     engine_state.cxx
     engine_frame.cxx
     object_data_hook.cxx
+    object_data_mesh.cxx
     channel_vtable.cxx
     channel_kind.cxx
     channel_ref.cxx

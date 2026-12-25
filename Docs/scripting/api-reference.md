@@ -1205,6 +1205,116 @@ The host releases the mesh and attached data when the queue is consumed
 or invalidated, including on device Reset. `captured_world()` returns a
 copy of the matrix that can be saved independently of the mesh.
 
+### `tw.dx.prepare_captured_batch(count, layout, values)` → CapturedBatch
+
+API 11. Packs constants for 1 to 64 repeats of a captured mesh. Supply
+`layout.vertex`, `layout.pixel`, or both. Each stage specifies its first
+register and the number of consecutive float4 registers, for example
+`{ first = 12, registers = 1 }`. Put the vertex values first and then
+the pixel values for each instance in one flat table. The function copies
+the required values in order. You can reuse the resulting script-owned
+batch across callbacks and frames. It holds constants and layout only.
+
+### `state:draw_captured_batch(batch)` → HRESULT, submitted
+
+API 11, inside `object:on_postprocess`. Select a shader pair and pass
+a batch made by `tw.dx.prepare_captured_batch()`. Requires a successful
+`capture_mesh("overlay")` by this script and a source draw still owned
+by the game. Batch registers must fit the device limits and stay clear
+of constants supplied by the shader pair, including its transform range.
+
+The host binds the mesh, shaders, and draw state once. Each instance sets
+its constants and submits an indexed draw in the order supplied. The host
+restores the original device state when the call ends. On error, `submitted`
+is the number of successfully submitted instances. A partial batch can
+already be visible when the call returns a negative HRESULT.
+
+### `tw.dx.copy_mesh(group, name_or_index)` → Mesh or nil, HRESULT
+
+API 11. Copies CPU-side geometry from a loaded `3D ObjectData` channel.
+Pass the geometry channel returned by `state:geometry()` or obtained from
+the graph.
+Use the numeric channel index when names repeat. Call this from an
+approved Direct3D script on demand while the group is loaded. It keeps
+positions, normals, UV0 and 16-bit triangle indices. If the source has
+no UV set, UV0 is zero. It copies geometry only. Set up shaders and
+materials separately.
+
+Each mesh supports up to 8192 vertices and 16 384 triangles. A script can
+hold 32 meshes, with 64 slots shared among scripts. A missing channel or
+unloaded group returns `nil, E_HANDLE`. An unsupported channel or format
+returns `nil, D3DERR_NOTAVAILABLE`.
+
+### `tw.dx.bake_mesh(parts, root)` → Mesh or nil, HRESULT
+
+API 11. Combines 1 to 24 parts supplied as `{ mesh = mesh, world = matrix }`.
+Each matrix is a flat 16-number, row-major affine transform into the same
+coordinate space. `root` is a one-based index into `parts`, with a default
+of 1. The result uses the root part's local space. The plugin transforms
+positions and normals, rebases indices, and keeps each vertex's original
+part-local position as a shader attribute. The result owns a separate
+copy. The input handles can be released immediately after this call.
+
+### `mesh:info()` → table or nil
+
+API 11. Returns `{ vertices = integer, triangles = integer }` for a live
+mesh, or nil after release.
+
+### `mesh:release()` → boolean
+
+API 11. Frees this script's mesh. The first call returns true and subsequent
+calls return false. Unloading the script releases its remaining meshes.
+
+### `state:draw_mesh(mesh)` → HRESULT
+
+API 11, inside `object:on_postprocess`. Select a shader pair with
+`state:shader_pair()` first. This submits the mesh as an indexed triangle
+list at the callback's existing destination with read-only scene depth by
+default. As with other postprocess draws, the optional `transforms` range
+receives the triggering draw's World, View and Projection. For a baked
+mesh, select the callback of the root part or supply your own transforms.
+
+Vertex shader inputs are `POSITION0` (`float3`), `NORMAL0` (`float3`),
+`TEXCOORD0` (`float2` UV0) and `TEXCOORD1` (`float3` original part-local
+position). The first draw uploads the GPU buffers. Device Reset frees the
+GPU buffers and the next draw recreates them from the owned CPU copy.
+
+### `tw.dx.prepare_instances(count, layout, values)` → InstanceBatch
+
+API 11. Packs 1 to 256 copies for one hardware-instanced draw. `layout`
+maps vertex shader `TEXCOORD` indices 3 through 7 to widths of 1 through
+4 floats. For example `{ [3] = 3, [5] = 4 }` packs a `float3 TEXCOORD3`
+and a `float4 TEXCOORD5` in each instance row. Supply one flat table with
+exactly `count` rows. Within each row, put fields in ascending semantic
+order. Skipped semantics take no space. Every value must be finite and
+fit in a float32. The function copies the data. A script can reuse its
+batch across draws and frames while keeping a reference to the handle.
+
+### `state:draw_captured_instanced(batch)` → HRESULT
+
+API 11, inside `object:on_postprocess`. Select a shader pair and pass
+an `InstanceBatch`. Requires a successful `capture_mesh("overlay")`
+requested by this script for the current source draw. The stock draw must
+remain owned by the game. The captured mesh supplies `POSITION0`,
+`NORMAL0` and `TEXCOORD0` (UV0). Instance values arrive at the vertex
+shader inputs specified by the batch layout.
+
+### `state:draw_mesh_instanced(mesh, batch)` → HRESULT
+
+API 11, inside `object:on_postprocess`. Draws a script-owned `Mesh` and
+an `InstanceBatch` after selecting a shader pair. The mesh supplies the
+same vertex inputs as `draw_mesh`, including original part-local position
+in `TEXCOORD1`. Use the callback of your root part for automatic scene
+transforms, or supply your own transforms in the shader pair.
+
+Each instanced call submits one indexed draw using the active `vs_3_0`
+and `ps_3_0` pair. The device needs hardware vertex processing and two
+vertex streams that support the declared stride. Unsupported device or
+capture configurations return `D3DERR_NOTAVAILABLE`. Both methods restore
+the original declaration, stream bindings and frequencies along with the
+draw state. For a captured-mesh fallback, select a compatible shader pair
+and call `draw_captured_batch` with its corresponding register layout.
+
 ### `state:draw_primitive_up(primitive, count, vertices)`
 
 Draws a triangle list or strip from a `tw.dx.structs.vertices` array
@@ -1375,7 +1485,8 @@ not resolve".
 
 ### `tw.api_version` → number
 
-The current version is `10`. API 10 adds object blend and depth state overrides,
+The current version is `11`. API 11 adds batched repeats of captured meshes.
+API 10 adds object blend and depth state overrides,
 per-geometry callbacks and render pass context.
 API 9 adds HLSL jobs and shader bindings. API 8 adds mip filtering,
 anisotropy limits and ImportObject draw channels. API 7 adds individual object draw callbacks.

@@ -77,6 +77,10 @@ std::array<std::int64_t, k_max_depth> g_started {};
 std::array<int, k_max_depth> g_owners {};
 int g_depth = 0;
 
+tw::lua::sched::profile_observer g_profile_observer {};
+std::array<std::int64_t, k_max_depth> g_profile_children {};
+bool g_profile_frame = false;
+
 double g_ms_per_tick = 0.0;
 
 [[nodiscard]] std::int64_t now_ticks() noexcept
@@ -326,6 +330,11 @@ void tick_frame() noexcept
         return;
     }
 
+    if(g_profile_observer.begin_frame != nullptr) {
+        g_profile_frame = g_profile_observer.begin_frame(
+            tw::engine::frame::count(), now_ticks(), tw::lua::registry::count(), g_ms_per_tick, tw::engine::state::ready());
+    }
+
     // First subscriber on the engine thread after the group registry and the state machine, so what
     // it reads is this frame's state, not the previous one's (see plugin/load.cxx).
     dispatch_lifecycle();
@@ -344,11 +353,14 @@ void tick_frame() noexcept
 
 void post_tick_frame() noexcept
 {
-    if(tw::lua::vm::state() == nullptr || !tw::engine::state::ready()) [[unlikely]] {
-        return;
+    const bool ready = tw::lua::vm::state() != nullptr && tw::engine::state::ready();
+    if(ready) [[likely]] {
+        run_export(tw::lua::vm::fn::dispatch_post_tick, &g_broken[d_post_tick], "on_post_tick", [](lua_State*) { return 0; });
     }
 
-    run_export(tw::lua::vm::fn::dispatch_post_tick, &g_broken[d_post_tick], "on_post_tick", [](lua_State*) { return 0; });
+    if(std::exchange(g_profile_frame, false)) [[unlikely]] {
+        g_profile_observer.end_frame(ready);
+    }
 }
 
 bool dispatch_call(int subscription_id) noexcept
@@ -432,6 +444,9 @@ bool enter(int owner, int kind) noexcept
         if(g_depth < k_max_depth) [[likely]] {
             g_started[static_cast<std::size_t>(g_depth)] = now_ticks();
             g_owners[static_cast<std::size_t>(g_depth)] = owner;
+            if(g_profile_frame) [[unlikely]] {
+                g_profile_children[static_cast<std::size_t>(g_depth)] = 0;
+            }
         }
         ++g_depth;
     }
@@ -454,6 +469,13 @@ void leave(int owner, int kind, const char* error) noexcept
 
     --g_depth;
     const std::int64_t elapsed = g_depth < k_max_depth ? now_ticks() - g_started[static_cast<std::size_t>(g_depth)] : 0;
+    if(g_profile_frame && g_depth < k_max_depth) [[unlikely]] {
+        const auto depth = static_cast<std::size_t>(g_depth);
+        g_profile_observer.callback_finished(owner, kind, elapsed - g_profile_children[depth]);
+        if(depth > 0) {
+            g_profile_children[depth - 1] += elapsed;
+        }
+    }
 
     tw::lua::script* const script = tw::lua::registry::find(owner);
     if(script == nullptr) [[unlikely]] {
@@ -468,6 +490,12 @@ void leave(int owner, int kind, const char* error) noexcept
         tw::lua::diag::report(owner, tw::lua::diag::level::error, tw::lua::callback_name(static_cast<callback>(kind)), error);
         count_error(*script, error);
     }
+}
+
+void set_profile_observer(profile_observer observer) noexcept
+{
+    g_profile_frame = false;
+    g_profile_observer = observer;
 }
 
 bool runnable(int owner) noexcept
