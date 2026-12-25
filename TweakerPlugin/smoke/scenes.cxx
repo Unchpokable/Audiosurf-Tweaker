@@ -871,6 +871,55 @@ void tab_view_overflow_frame(scene_ctx& ctx)
     }
 }
 
+// A long page with a scrollbar crossfades to a short page without one. The outgoing page's scrollbar
+// must fade with its content, not sit at full opacity until the transition ends and vanish abruptly.
+void tab_view_scroll_fade_frame(scene_ctx& ctx)
+{
+    static tab_view tabs { "bench_scroll_fade_tabs", { 440.f, 220.f } };
+    static bool ready = false;
+    if(!ready) {
+        static const std::string_view k_labels[] = { "Long", "Short" };
+        tabs.set_tabs(k_labels);
+        ready = true;
+    }
+
+    begin_bench(ctx);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    tabs.begin();
+    if(tabs.begin_view(0)) {
+        for(int row = 0; row < 22; ++row) {
+            ImGui::Text("A scrollable row %02d, long enough to need the page scrollbar.", row);
+        }
+        tabs.end_view();
+    }
+    if(tabs.begin_view(1)) {
+        ImGui::TextUnformatted("Short page without a scrollbar.");
+        tabs.end_view();
+    }
+    tabs.end();
+    ctx.mark("tabs", ImRect { origin, ImVec2 { origin.x + 440.f, origin.y + 220.f } });
+    end_bench();
+
+    const int f = ctx.frame();
+    click_at(ctx, 30, tab_center(ctx.rect("tabs"), 1));
+    if(f == 25) {
+        ctx.capture("before");
+    }
+    else if(f == 36) {
+        ctx.capture("fade-early");
+    }
+    else if(f == 40) {
+        ctx.capture("fade-mid");
+    }
+    else if(f == 46) {
+        ctx.capture("fade-late");
+    }
+    else if(f == 80) {
+        ctx.capture("settled");
+        ctx.finish();
+    }
+}
+
 // list_view: the items replaced while a row is selected and another hovered (R5). The shot right after
 // must show both still lit, not fading in from nothing.
 void list_view_refresh_frame(scene_ctx& ctx)
@@ -2408,6 +2457,7 @@ const scene k_scenes[] = {
     { "slider-escape", "press jumps to the pointer, drag, Escape, release, label click", k_bench_canvas, nullptr, &slider_escape_frame },
     { "tab-view-back", "back to the page being left, mid-transition", k_bench_canvas, nullptr, &tab_view_back_frame },
     { "tab-view-overflow", "long labels and more tabs than fit; wheel over the column", k_bench_canvas, nullptr, &tab_view_overflow_frame },
+    { "tab-view-scroll-fade", "a long page's scrollbar crossfades out to a short page", k_bench_canvas, nullptr, &tab_view_scroll_fade_frame },
     { "list-view-refresh", "items replaced under a selection and a hover", k_bench_canvas, nullptr, &list_view_refresh_frame },
     { "disabled", "disabled button, toggle, strip; toggle hover and press", k_bench_canvas, nullptr, &disabled_frame },
     { "form-controls", "ui/form: every kind on a script page; click toggle, choice, button", ImVec2 { 480.f, 720.f }, nullptr, &form_controls_frame },
