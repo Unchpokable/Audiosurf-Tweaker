@@ -188,7 +188,13 @@ void tab_view::begin()
     };
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(outer.Min, outer.Max, kit::paint::to_u32(theme::surface_muted), m_rounding);
+    // Inside a glass host the window's backdrop already supplies the body. Leaving this frame
+    // transparent (instead of the old opaque surface_muted fill) is what makes the blur visible
+    // under the tabs and content; the border still frames the panel. Standalone benches and
+    // effects=off have no glass host and keep the solid fill.
+    if(!kit::paint::surface_over_glass()) {
+        draw->AddRectFilled(outer.Min, outer.Max, kit::paint::to_u32(theme::surface_muted), m_rounding);
+    }
     draw->AddRect(outer.Min, outer.Max, kit::paint::to_u32(theme::border), m_rounding);
 
     if(m_content.step() >= 0.999f && m_previous_tab >= 0) {

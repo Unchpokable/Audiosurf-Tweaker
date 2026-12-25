@@ -216,7 +216,10 @@ void popup_menu::paint_chrome(ImVec2 frame_min, ImVec2 frame_max) const
     ImVec4 glass_tint = theme::surface;
     glass_tint.w = theme::material::popup_alpha;
     const backdrop::style material { theme::material::popup_blur_px, glass_tint, rounding, false };
-    if(!backdrop::add(draw, ImRect { frame_min, frame_max }, material, ImGui::GetStyle().Alpha)) {
+    if(backdrop::add(draw, ImRect { frame_min, frame_max }, material, ImGui::GetStyle().Alpha)) {
+        tw::ui::kit::paint::mark_glass_host();
+    }
+    else {
         draw->AddRectFilled(frame_min, frame_max, kit::paint::to_u32(theme::surface), rounding);
     }
 

@@ -93,6 +93,14 @@ void row_background(ImDrawList* draw, const ImVec2& min, const ImVec2& max, floa
 bool scroll_body_begin(const char* id, ImVec2 size, float padding, float rounding, ImGuiWindowFlags flags = 0);
 void scroll_body_end();
 
+// Glass surface handoff: window_begin and popup_menu mark the current window once their backdrop
+// callback has actually been recorded. Nested surfaces (tab_view's frame and scroll_body's child
+// background) then keep that backdrop visible instead of painting an opaque panel on top of it.
+// Both are frame-stamped and keyed on the ImGui window ancestry, so ordinary windows and the
+// standalone bench scenes keep their solid fills, and effects=off falls back with no extra state.
+void mark_glass_host() noexcept;
+[[nodiscard]] bool surface_over_glass() noexcept;
+
 // A colour as a round swatch - color_field, the theme editor's rows: `diameter` across, the colour inside a
 // theme::border ring, glowing in its own hue `hover_t` of the way. A colour that is not opaque sits on a
 // checkerboard, so a half-transparent one does not pass for a darker opaque one (review R16).

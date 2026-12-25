@@ -324,8 +324,8 @@ namespace paint = tw::ui::kit::paint;
 |---|---|---|
 | `lerp`, `to_u32`, `apply_style_alpha`, `resolve_size` | смешение, цвет с альфой стиля, размер «0 = по умолчанию» | все |
 | `row_background(draw, min, max, hover_t, select_t)` | карточка строки: `surface_row` → `surface_row_hover` → `accent_selected` с рамкой, `radius::row`; выбранная под указателем не меняется; зазор — раскладка вызывающего | `list_item`, `list_view`, треки, скрипты |
-| `scroll_body_begin(id, size, padding, rounding, flags)` / `scroll_body_end()` | область с прокруткой: child на `surface`, рамка `border`, отступ из `space`; `end` — всегда | `list_view`, треки, тело панели неба, контент `tab_view` |
-| `window_begin(name, title, closable)` → прямоугольник заголовка | `Begin` окна оверлея и его хром: тело `surface`, рамка `border_window`, `radius::window`, заголовок `title_h` с многоточием; закрывать `ImGui::End()` | меню, панель неба |
+| `scroll_body_begin(id, size, padding, rounding, flags)` / `scroll_body_end()` | область с прокруткой: child на `surface`, рамка `border`, отступ из `space`; под glass-host `ChildBg` прозрачный (видно стекло хоста), иначе `surface`; `end` — всегда | `list_view`, треки, тело панели неба, контент `tab_view` |
+| `window_begin(name, title, closable)` → прямоугольник заголовка | `Begin` окна оверлея и его хром: тело стекло (`backdrop::add`, иначе `surface`), рамка `border_window`, `radius::window`, заголовок `title_h` с многоточием; закрывать `ImGui::End()` | меню, панель неба |
 | `close_button_rect(title)` / `close_button(draw, slot, hover_t)` | крестик в конце заголовка: где он (для `interact`) и как выглядит | панель неба |
 | `resize_grip_rect(window_max)` / `resize_grip(draw, window_max)` | уголок ресайза — две дуги, концентричные углу окна | меню |
 | `label_row(label, control)` → прямоугольник текста | подпись по центру строки высотой `max(контрол, строка)`, с многоточием; курсор — у правого края под контрол его настоящего размера | Tweaks, Settings, Skybox, Mods |
@@ -342,6 +342,14 @@ namespace paint = tw::ui::kit::paint;
 
 Рецепт с состоянием не заводится: крестик и уголок — пара «прямоугольник для `interact`» + «рисунок по `t`»,
 `channel` держит вызывающий. `paint` от `anim` не зависит.
+
+**Стекло под контентом (Ф2a).** `window_begin` и `popup_menu` после успешного `backdrop::add`
+зовут `paint::mark_glass_host()` (frame-stamped host текущего `ImGuiWindow`). `tab_view::begin`
+и `scroll_body_begin` спрашивают `paint::surface_over_glass()` (обход `ParentWindow`) и под
+glass-host не рисуют непрозрачную заливку (`surface_muted`/`surface`) — виден уже существующий
+blur окна/попапа; новых backdrop-callback'ов нет. Вне glass-host (`effects=off`, bench,
+`glass-disabled`) — прежний solid. Строки/карточки/поля остаются плотными; `text_muted` на
+window glass нужно проверять на контраст в игре (§17 плана).
 
 ---
 
