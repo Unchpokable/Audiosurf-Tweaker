@@ -33,6 +33,7 @@
 #include "ui/widgets/button.hxx"
 #include "ui/widgets/color_field.hxx"
 #include "ui/widgets/color_picker.hxx"
+#include "ui/widgets/confirm_dialog.hxx"
 #include "ui/widgets/item_group.hxx"
 #include "ui/widgets/list_item.hxx"
 #include "ui/widgets/list_view.hxx"
@@ -2306,51 +2307,83 @@ void menu_dynamic_frame(scene_ctx& ctx)
     }
 }
 
-// Baseline of the stock approval dialog currently opened from Scripts for a Direct3D script. The
-// body mirrors lua_ui.cxx::draw_approval() while it is still raw ImGui, so a future shared modal
-// can replace it with a visible before/after in the stand. The background tab is Skins only because
-// smoke_test does not link the Lua UI; the real dialog is drawn over the Scripts page.
+// The shared approval dialog over the menu. The background tab is Skins only because smoke_test does
+// not link the Lua UI; the real dialog is drawn from the Scripts page. The old stock-ImGui baseline
+// is in git history (fa63ab9) and Temp/ui-approval-baseline/approval-modal-baseline.png.
+confirm_dialog g_approval { "approval_modal" };
+confirm_dialog g_approval_cancel { "approval_modal_cancel" };
+
+confirm_content approval_modal_content()
+{
+    return confirm_content {
+        "SCRIPT PERMISSION",
+        "Enable Direct3D script?",
+        "This script requests direct access to the Direct3D 9 device.",
+        "A script error can disrupt rendering or crash the game.",
+        "Script",
+        "3d_tweaks.lua",
+        "SHA-256",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "Enable Direct3D",
+        "Cancel",
+    };
+}
+
 void approval_modal_setup(scene_ctx&)
 {
     open_menu(0);
+    g_approval.open();
 }
 
 void approval_modal_frame(scene_ctx& ctx)
 {
     tw::smoke::draw_overlay(ctx);
 
-    constexpr auto title = "Enable Direct3D script?";
-    if(ctx.frame() == 4) {
-        ImGui::OpenPopup(title);
-    }
+    (void)g_approval.update(approval_modal_content());
 
-    bool open = true;
-    if(ImGui::BeginPopupModal(title, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
-        constexpr auto file = "3d_tweaks.lua";
-        constexpr auto hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 420.f);
-        ImGui::TextUnformatted(file);
-        ImGui::Spacing();
-        ImGui::TextUnformatted("This script requests direct access to the Direct3D 9 device. "
-                               "A script error can disrupt rendering or crash the game.");
-        ImGui::Spacing();
-        ImGui::TextWrapped("SHA-256 %s", hash);
-        ImGui::PopTextWrapPos();
-
-        if(ImGui::Button("Cancel")) {
-            ImGui::CloseCurrentPopup();
-            open = false;
+    if(ctx.frame() == 30) {
+        ctx.capture("idle");
+        const ImRect card = ctx.window("confirm_dialog");
+        if(card.GetWidth() > 0.f) {
+            ctx.mouse_move(ImVec2 { card.Max.x - 94.f, card.Max.y - 42.f });
         }
-        ImGui::SameLine();
-        if(ImGui::Button("Enable")) {
-            ImGui::CloseCurrentPopup();
-            open = false;
-        }
-        ImGui::EndPopup();
     }
+    if(ctx.frame() == 70) {
+        ctx.capture("hover-enable");
+    }
+    if(ctx.frame() == 72) {
+        ctx.mouse_button(ImGuiMouseButton_Left, true);
+    }
+    if(ctx.frame() == 74) {
+        ctx.mouse_button(ImGuiMouseButton_Left, false);
+    }
+    if(ctx.frame() == 80) {
+        ctx.capture("confirmed");
+        ctx.finish();
+    }
+}
 
-    if(ctx.frame() == 40) {
-        ctx.capture("baseline");
+void approval_modal_cancel_setup(scene_ctx&)
+{
+    open_menu(0);
+    g_approval_cancel.open();
+}
+
+void approval_modal_cancel_frame(scene_ctx& ctx)
+{
+    tw::smoke::draw_overlay(ctx);
+    (void)g_approval_cancel.update(approval_modal_content());
+
+    if(ctx.frame() == 8) {
+        ctx.key(ImGuiKey_Escape, true);
+    }
+    if(ctx.frame() == 10) {
+        ctx.key(ImGuiKey_Escape, false);
+    }
+    if(ctx.frame() == 30) {
+        if(!g_approval_cancel.opened()) {
+            ctx.capture("cancelled");
+        }
         ctx.finish();
     }
 }
@@ -2408,7 +2441,8 @@ const scene k_scenes[] = {
     { "glass-popup", "context popup over the real Player menu; dismiss-click close-mid", k_module_canvas, &menu_player_setup, &glass_popup_frame },
     { "glass-edge", "menu at the right/bottom edge and its Character popup, clamped", k_module_canvas, &glass_edge_setup, &glass_edge_frame },
     { "glass-disabled", "same as glass-window with no backdrop backend: solid fill", k_module_canvas, &glass_window_setup, &glass_window_frame, false },
-    { "approval-modal", "stock approval dialog opened from Scripts (current baseline)", k_module_canvas, &approval_modal_setup, &approval_modal_frame },
+    { "approval-modal", "approval dialog over the menu: idle, hover-Enable, confirmed", k_module_canvas, &approval_modal_setup, &approval_modal_frame },
+    { "approval-modal-cancel", "Escape cancels the approval dialog and closes it", k_module_canvas, &approval_modal_cancel_setup, &approval_modal_cancel_frame },
 };
 } // namespace
 

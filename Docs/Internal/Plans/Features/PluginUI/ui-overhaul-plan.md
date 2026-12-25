@@ -1006,8 +1006,8 @@ light-тема и тестовый чек-лист; переезд на `tab_vie
 
 Полный инвентарь, ссылки и проверки — в
 [ui-usage-audit-2026-12-25.md](ui-usage-audit-2026-12-25.md). После пересборки текущего HEAD
-смоук: 53 сцены / 165 PNG, 0 failed (164 прежних снимка identical + новый
-`approval-modal-baseline`; сам диалог — §14).
+на момент аудита было 53 сцены / 165 PNG, 0 failed (164 прежних снимка identical +
+`approval-modal-baseline`); после реализации §14 — 54 сцены / 168 PNG.
 
 ---
 
@@ -1291,3 +1291,32 @@ float nav_height() const noexcept;          // horizontal strip height; 0 for ve
 - **Риски:** modal над вложенным `tab_view`/z-order; клики-сквозь; потеря `open`-флага при
   переключении вкладок; Esc-conflict с закрытием меню; hash-wrap; shadow clip; контраст
   danger-tone в light; изменение default-вида `button` (tone default обязан быть neutral).
+
+### 14.5 Статус реализации (25.12.2026)
+
+Первый проход сделан:
+
+- **`ui/widgets/confirm_dialog.hxx/.cxx`** (`tweaker_ui`): hidden-chrome ImGui modal
+  (`NoDecoration|NoMove|NoSavedSettings|NoScrollbar|NoScrollWithMouse|NoNav|NoBackground`) с
+  собственным тёмным scrim, карточкой 540 px (адаптивно к viewport), тенью, warning-плиткой,
+  eyebrow+title, well'ами имени файла и полного хэша (2×32, без обрезки), двумя абзацами
+  предупреждения, кнопкой `Copy` (кладёт весь хэш), `Cancel` и `Enable Direct3D`.
+  `Enter` не подтверждает; `Esc`, X и `Cancel` — отмена; клик по фону игнорируется.
+- **`button_tone`** (additive в `button`): `neutral` (default, вид прежний) и `warning` —
+  жёлтый border/hover/press для `Enable Direct3D`.
+- **`lua_ui.cxx`**: `draw_approval()` переведён на `confirm_dialog`; сырые
+  `OpenPopup/BeginPopupModal/ImGui::Button`, `PushTextWrapPos` и `k_approval_wrap_width`
+  удалены. Проверка `registry::find(prompt.id)`/`file` и вызов
+  `set_enabled(prompt.id, true, prompt.hash)` сохранены; `Cancel`/X/Esc только сбрасывают
+  запрос. `g_open_approval_prompt` заменён на `g_approval_dialog.open()`.
+- **Стенд:** сцена `approval-modal` теперь рисует реальный `confirm_dialog` и снимает
+  `idle`, `hover-enable`, `confirmed` (клик по Enable закрывает диалог); добавлена
+  `approval-modal-cancel` (`Esc` закрывает). Итого **54 сцены / 168 PNG**, 0 failed;
+  164 прежних снимка identical, 4 новых кадра модалки; `approval-modal-baseline` из `fa63ab9`
+  остаётся в `Temp/ui-approval-baseline/` для before/after.
+- **Ещё не сделано (Ф3/Ф4 и доводка):** presence/fade и reduced-motion для scrim/карточки;
+  focus-ring и Tab-навигация (сейчас `Esc` работает, `Enter` безопасно не подтверждает);
+  светлая тема и проверка контраста warning-тона; сцены с длинным именем/хэшем и узким окном;
+  проверка `Cancel`/X/Copy кликами в стенде и полный ручной чек-лист в игре; lifecycle при
+  закрытии меню/исчезновении скрипта (prompt должен отменяться, не зависать) — проверить и
+  при необходимости добавить явный `cancel` при уходе со страницы.

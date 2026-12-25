@@ -42,6 +42,7 @@ lua_ui, sky_*
 | `TweakerPlugin/src/ui/kit/interact.hxx\|.cxx` | `interact`, `hovering`, `fade_disabled` |
 | `TweakerPlugin/src/ui/kit/paint.hxx\|.cxx` | Рецепты отрисовки |
 | `TweakerPlugin/src/ui/widgets/*.hxx\|.cxx` | Виджеты |
+| `TweakerPlugin/src/ui/widgets/confirm_dialog.*` | Модальный confirm-dialog (`approval-modal`): scrim, карточка, warning-tone, Copy/Cancel/Enable |
 | `TweakerPlugin/src/ui/form/form.hxx\|.cxx` | Форма: страница контролов из данных (вкладки скриптов) |
 | `TweakerPlugin/src/ui/plugins/interactive/menu.*` | Меню: окно, вкладки Skins / Tweaks / Settings, редактор темы |
 | `TweakerPlugin/src/ui/plugins/interactive/player.*` | Вкладка Quick Player (свой список треков на `kit`) |
@@ -64,9 +65,12 @@ Scripts и Skybox и панель неба живут в самой DLL (им н
 сырые ImGui и входят в общий будущий переход на `paint::tooltip`. Стенд `smoke_test` его не видит:
 это DLL-only подэкран, проверка — в игре.
 
-Модальный диалог подтверждения Direct3D (`lua_ui.cxx::draw_approval()`) пока остаётся сырым
-`BeginPopupModal` со стоковыми кнопками; его переделка в общий `confirm_dialog` и baseline-сцена
-`approval-modal` описаны в `ui-overhaul-plan.md` §14.
+Модальный диалог подтверждения Direct3D (`lua_ui.cxx::draw_approval()`) теперь рисуется общим
+`ui/widgets/confirm_dialog`: скрытый chrome у ImGui-modal'а, свой scrim/карточка, warning-плитка,
+well'ы имени/полного SHA-256, `Copy`, `Cancel` и `Enable Direct3D` с `button_tone::warning`.
+`Esc`/X/`Cancel` отменяют, `Enter` не подтверждает, клик по фону игнорируется. Старый стоковый
+baseline (`approval-modal-baseline`) остался в истории `fa63ab9`/`Temp/ui-approval-baseline/`.
+Сцены — `approval-modal` и `approval-modal-cancel`; правила и доводка — `ui-overhaul-plan.md` §14.
 
 ---
 
@@ -936,8 +940,9 @@ build\x86-release\bin\tweaker_ui_smoke.exe --compare <до> <после> [--diff
 событий формы: то, что картинка иначе не показала бы), и `item-group-fill`. Динамические вкладки меню —
 `menu-dynamic-tabs` (раскадровка: добавление под выбранной, удаление выбранной, переименование и приглушение,
 повторная отправка того же списка изнутри страницы, рост окна под широкую страницу). Модульные — статика оверлея, вкладки меню, офлайн,
-переход вкладок, строки треков, меню трека, попап персонажа. `approval-modal` — baseline
-стокового диалога подтверждения Direct3D (см. §14 плана). Полный список — `--list`.
+переход вкладок, строки треков, меню трека, попап персонажа. `approval-modal` и
+`approval-modal-cancel` — confirm-dialog подтверждения Direct3D (см. §14 плана). Полный
+список — `--list`.
 
 **Чего стенд не видит:** вкладки Scripts и Skybox и панель неба живут в DLL. Их строки и хром — рецепты
 `paint`, которые стенд снимает напрямую; собранные вкладки проверяются в игре.

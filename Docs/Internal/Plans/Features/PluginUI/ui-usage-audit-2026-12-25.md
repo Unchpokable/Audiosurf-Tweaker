@@ -68,7 +68,7 @@
 
 | Категория | Где сейчас | Комментарий |
 |---|---|---|
-| Настоящая modal | `lua_ui.cxx:604-632` (`OpenPopup`/`BeginPopupModal`/`ImGui::Button`/`CloseCurrentPopup`) | стоковое окно, не kit; отдельный план — §14 (`approval-modal`) |
+| Approval modal | `lua_ui.cxx::draw_approval()` → `ui/widgets/confirm_dialog.*` | **исправлено 25.12:** сырой `BeginPopupModal`/`ImGui::Button` заменён общим `confirm_dialog`; см. §14 |
 | Тултипы | всего **15** сайтов: `lua_profiler_ui` (4), `lua_ui` (7), `form` (1), `player` (2), `color_picker` (1) | было 10, новые +5; единого `paint::tooltip` нет |
 | Стоковые поля/контролы | `number_input.cxx:82` (`InputScalar`), `slider.cxx:157-209` (`InputFloat`), `color_picker.cxx:412,431` (`InputScalar`/`InputText`), `sky_ui.cxx:213` (`TreeNode`), `form.cxx:610` (`Separator`) | без изменений; поля/пикер всё ещё не анимированы |
 | Текст/раскладка | `lua_ui.cxx` (53), `sky_ui.cxx` (44), `lua_profiler_ui.cxx` (40), `player.cxx` (29), `menu.cxx` (21), `sky_panel.cxx` (2) | счётчики — по сырым control/text-вызовам вне `ui/widgets`/`kit`; Profiler добавил 40 |
@@ -131,12 +131,12 @@
 
 ## 6. Проверка текущего состояния
 
-- После добавления baseline-сцены `approval-modal`
-  (`tweaker_ui_smoke.exe --shots Temp/ui-approval-audit-shots`): **53 сцены, 0 failed, 165 PNG**;
-  164 прежних снимка identical + новый `approval-modal-baseline`.
-- Сравнение с pre-merge `Temp/ui-final-shots`: 163 identical, 2 новых
-  (`glass-popup-reopened-no-popup`, `approval-modal-baseline`) — UI-снимки merge не изменил.
-- В текущем `smoke/scenes.cxx` упоминаний Profiler нет (`--list` — 53 сцены, Profiler отсутствует;
-  `approval-modal` — baseline модалки, см. §14).
+- После перевода approval modal на `confirm_dialog` (`tweaker_ui_smoke.exe --shots
+  Temp/ui-approval-new-full`): **54 сцены, 0 failed, 168 PNG**; 164 прежних снимка identical,
+  4 новых кадра approval-сцены (`idle`, `hover-enable`, `confirmed`, `cancelled`).
+- Сравнение с pre-merge `Temp/ui-final-shots`: 163 identical, 5 новых
+  (`glass-popup-reopened-no-popup` + 4 кадра approval-сцены) — UI-снимки merge не изменил.
+- В текущем `smoke/scenes.cxx` упоминаний Profiler нет (`--list` — 54 сцены, Profiler отсутствует);
+  `approval-modal` и `approval-modal-cancel` — сцены нового `confirm_dialog`, см. §14.
 - Продуктовый код не изменялся; изменены только документы: этот отчёт, §12
   `ui-overhaul-plan.md` и строка/примечание о Profiler в `tweaker-plugin-widgets.md`.
