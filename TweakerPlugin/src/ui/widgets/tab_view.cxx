@@ -188,7 +188,13 @@ void tab_view::begin()
     };
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(outer.Min, outer.Max, kit::paint::to_u32(theme::surface_muted), m_rounding);
+    // Inside a glass host the window's backdrop already supplies the body. Leaving this frame
+    // transparent (instead of the old opaque surface_muted fill) is what makes the blur visible
+    // under the tabs and content; the border still frames the panel. Standalone benches and
+    // effects=off have no glass host and keep the solid fill.
+    if(!kit::paint::surface_over_glass()) {
+        draw->AddRectFilled(outer.Min, outer.Max, kit::paint::to_u32(theme::surface_muted), m_rounding);
+    }
     draw->AddRect(outer.Min, outer.Max, kit::paint::to_u32(theme::border), m_rounding);
 
     if(m_content.step() >= 0.999f && m_previous_tab >= 0) {
@@ -361,6 +367,12 @@ bool tab_view::begin_view(int tab_index)
         page_flags |= ImGuiWindowFlags_NoInputs;
     }
 
+    // Alpha has to be on the stack before BeginChild: ImGui renders a child's scrollbar during
+    // BeginChild (in the parent's draw list), before any of our content is submitted. Pushing it
+    // only afterwards faded the page's text but left the outgoing scrollbar at full opacity until
+    // the crossfade ended, when it vanished abruptly. Keep Alpha until end_view(), popping only the
+    // window padding right after BeginChild.
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * alpha);
     // AlwaysUseWindowPadding: a child without a border ignores WindowPadding otherwise.
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4 { 0.f, 0.f, 0.f, 0.f });
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2 { m_page_pad, m_page_pad });
@@ -370,13 +382,13 @@ bool tab_view::begin_view(int tab_index)
     ImGui::PopStyleColor();
 
     if(!page_visible) {
+        ImGui::PopStyleVar(); // Alpha
         ImGui::EndChild();
         ImGui::PopID();
         m_page_begun = false;
         return false;
     }
 
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * alpha);
     m_view_open = true;
     return true;
 }

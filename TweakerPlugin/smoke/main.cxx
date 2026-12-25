@@ -60,6 +60,7 @@
 #include "ui/widgets/slider.hxx"
 
 #include "fake_host.hxx"
+#include "gl_backdrop.hxx"
 #include "gl_texture.hxx"
 #include "shots.hxx"
 
@@ -510,6 +511,9 @@ int run_interactive()
 
     ImGui_ImplWin32_InitForOpenGL(hwnd);
     ImGui_ImplOpenGL3_Init();
+    // Same GL reference as the snapshot stand: the interactive menu and its popups render with the
+    // backdrop callback when a backend is installed, and fall back to solid otherwise.
+    tw::smoke::gl_backdrop::install();
 
     tw::ui::plugins::statics::watermark::initialize();
     tw::ui::plugins::statics::pins::initialize();
@@ -571,6 +575,7 @@ int run_interactive()
 
     tw::ui::overlay_config::save();
 
+    tw::smoke::gl_backdrop::uninstall();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

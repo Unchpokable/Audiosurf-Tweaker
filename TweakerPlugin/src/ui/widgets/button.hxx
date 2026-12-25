@@ -9,6 +9,14 @@
 
 namespace tw::ui::widgets
 {
+// The default is the ordinary accent action. Warning marks a button whose consequence deserves a
+// second look (the approval dialog's "Enable Direct3D"): it still uses the button's motion, but the
+// border and hover/press fill switch from the accent to text_warning.
+enum class button_tone {
+    neutral,
+    warning,
+};
+
 class button {
 public:
     explicit button(const char* id, ImVec2 size = { 120.f, 32.f });
@@ -33,6 +41,8 @@ public:
     // If label is non-null, overrides stored label for this frame (ImGui::Button style).
     void update(const char* label = nullptr);
 
+    void set_tone(button_tone tone) noexcept;
+
     [[nodiscard]] bool clicked() const noexcept;
     [[nodiscard]] bool hovered() const noexcept;
 
@@ -46,6 +56,7 @@ private:
     bool m_held = false;
     bool m_clicked = false;
     bool m_enabled = true;
+    button_tone m_tone = button_tone::neutral;
 
     kit::anim::channel m_hover { theme::motion::hover };
     kit::anim::channel m_press { theme::motion::press };

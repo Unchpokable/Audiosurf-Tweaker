@@ -11,6 +11,7 @@ set(IMGUI_DIR "${CMAKE_SOURCE_DIR}/ImGui")
 add_executable(smoke_test EXCLUDE_FROM_ALL
     main.cxx
     fake_host.cxx
+    gl_backdrop.cxx
     gl_texture.cxx
     shots.cxx
     scenes.cxx

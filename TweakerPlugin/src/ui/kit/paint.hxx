@@ -93,6 +93,14 @@ void row_background(ImDrawList* draw, const ImVec2& min, const ImVec2& max, floa
 bool scroll_body_begin(const char* id, ImVec2 size, float padding, float rounding, ImGuiWindowFlags flags = 0);
 void scroll_body_end();
 
+// Glass surface handoff: window_begin and popup_menu mark the current window once their backdrop
+// callback has actually been recorded. Nested surfaces (tab_view's frame and scroll_body's child
+// background) then keep that backdrop visible instead of painting an opaque panel on top of it.
+// Both are frame-stamped and keyed on the ImGui window ancestry, so ordinary windows and the
+// standalone bench scenes keep their solid fills, and effects=off falls back with no extra state.
+void mark_glass_host() noexcept;
+[[nodiscard]] bool surface_over_glass() noexcept;
+
 // A colour as a round swatch - color_field, the theme editor's rows: `diameter` across, the colour inside a
 // theme::border ring, glowing in its own hue `hover_t` of the way. A colour that is not opaque sits on a
 // checkerboard, so a half-transparent one does not pass for a darker opaque one (review R16).
@@ -132,7 +140,9 @@ void pill(ImDrawList* draw, const ImVec2& min, const char* text, const ImVec4& t
 // window has. Position and size come from SetNextWindowPos/Size as usual. ImGui's own background, border
 // and nav highlight are off: a NoBackground window still draws a square border and a nav rect, and both
 // peek out from under the rounded corners. Returns the title bar's rect; end with ImGui::End().
-ImRect window_begin(const char* name, const char* title, bool closable = false);
+// `glass` defaults on: if a backdrop backend is installed the body uses it, otherwise the same call
+// falls back to the solid surface. Pass false to keep the chrome solid regardless (e.g. a benchmark).
+ImRect window_begin(const char* name, const char* title, bool closable = false, bool glass = true);
 
 // A window's close button at the right end of its title bar: where it goes (for kit::interact), and the
 // button drawn there with the pointer `hover_t` of the way onto it.

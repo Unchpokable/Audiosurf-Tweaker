@@ -10,6 +10,7 @@ namespace
 tw::ui::overlay_config::side g_feed_side = tw::ui::overlay_config::side::left;
 tw::ui::overlay_config::side g_pins_side = tw::ui::overlay_config::side::right;
 bool g_offline_pin = true;
+bool g_effects = true;
 std::string g_theme_overrides;
 std::filesystem::path g_loaded_path; // remembered by load(), used by the no-arg save()
 bool g_dirty = false;             // set by request_save(), cleared by flush()/save()
@@ -107,6 +108,14 @@ void load(const std::filesystem::path& path)
                 g_offline_pin = false;
             }
         }
+        else if(key == "effects") {
+            if(value == "on") {
+                g_effects = true;
+            }
+            else if(value == "off") {
+                g_effects = false;
+            }
+        }
         else if(key == "menu_pos_x") {
             g_menu_pos.x = parse_float(value, g_menu_pos.x);
         }
@@ -157,6 +166,7 @@ void save()
     file << "feed_side=" << side_to_string(g_feed_side) << '\n';
     file << "pins_side=" << side_to_string(g_pins_side) << '\n';
     file << "offline_pin=" << (g_offline_pin ? "true" : "false") << '\n';
+    file << "effects=" << (g_effects ? "on" : "off") << '\n';
     file << "menu_pos_x=" << g_menu_pos.x << '\n';
     file << "menu_pos_y=" << g_menu_pos.y << '\n';
     file << "menu_size_x=" << g_menu_size.x << '\n';
@@ -197,6 +207,16 @@ bool offline_pin() noexcept
 void set_offline_pin(bool value)
 {
     g_offline_pin = value;
+}
+
+bool effects_enabled() noexcept
+{
+    return g_effects;
+}
+
+void set_effects_enabled(bool value)
+{
+    g_effects = value;
 }
 
 const std::string& theme_overrides() noexcept

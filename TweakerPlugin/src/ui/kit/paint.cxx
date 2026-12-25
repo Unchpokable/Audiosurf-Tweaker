@@ -1,10 +1,12 @@
 // No TweakerPlugin PCH here - part of tweaker_ui, shared with smoke_test (same as ui/widgets/).
 #include "ui/kit/paint.hxx"
 
+#include "ui/backdrop.hxx"
 #include "ui/theme.hxx"
 
 #include <cmath>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -64,6 +66,50 @@ constexpr float k_grip_size = 16.f;
 
 namespace tw::ui::kit::paint
 {
+namespace
+{
+struct glass_host {
+    ImGuiWindow* window;
+    int frame;
+};
+
+// At most a handful live per frame: menu, sky panel, possibly a probe, and any popups. Entries from
+// earlier frames are discarded on every mark so nothing keeps a stale ImGuiWindow* alive.
+std::vector<glass_host> g_glass_hosts;
+} // namespace
+
+void mark_glass_host() noexcept
+{
+    ImGuiWindow* const window = ImGui::GetCurrentWindow();
+    if(window == nullptr) {
+        return;
+    }
+    const int frame = ImGui::GetFrameCount();
+    std::erase_if(g_glass_hosts, [frame](const glass_host& entry) { return entry.frame != frame; });
+    for(const glass_host& entry : g_glass_hosts) {
+        if(entry.window == window) {
+            return;
+        }
+    }
+    g_glass_hosts.push_back(glass_host { window, frame });
+}
+
+bool surface_over_glass() noexcept
+{
+    const int frame = ImGui::GetFrameCount();
+    for(const glass_host& entry : g_glass_hosts) {
+        if(entry.frame != frame) {
+            continue;
+        }
+        for(ImGuiWindow* window = ImGui::GetCurrentWindow(); window != nullptr; window = window->ParentWindow) {
+            if(window == entry.window) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 ImVec2 aspect_fit_size(ImVec2 src, ImVec2 slot) noexcept
 {
     if(src.x <= 0.f || src.y <= 0.f) {
@@ -125,7 +171,9 @@ void row_background(ImDrawList* draw, const ImVec2& min, const ImVec2& max, floa
 
 bool scroll_body_begin(const char* id, ImVec2 size, float padding, float rounding, ImGuiWindowFlags flags)
 {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::surface);
+    // Under a glass host the window's backdrop is the panel background; an opaque child would hide
+    // it. Bold text and borders keep the content readable, while the blur now reaches the page.
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, surface_over_glass() ? ImVec4 { 0.f, 0.f, 0.f, 0.f } : theme::surface);
     ImGui::PushStyleColor(ImGuiCol_Border, theme::border);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, rounding);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2 { padding, padding });
@@ -266,7 +314,7 @@ void pill(ImDrawList* draw, const ImVec2& min, const char* text, const ImVec4& t
     draw_pill(draw, min, text, ground, tint);
 }
 
-ImRect window_begin(const char* name, const char* title, bool closable)
+ImRect window_begin(const char* name, const char* title, bool closable, bool glass)
 {
     constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove
                                        | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings
@@ -287,7 +335,16 @@ ImRect window_begin(const char* name, const char* title, bool closable)
     const ImVec2 max { min.x + size.x, min.y + size.y };
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(min, max, to_u32(theme::surface), theme::radius::window);
+    ImVec4 glass_tint = theme::surface;
+    glass_tint.w = theme::material::window_alpha;
+    const backdrop::style material { theme::material::window_blur_px, glass_tint, theme::radius::window, false };
+    const bool backdrop_added = glass && backdrop::add(draw, ImRect { min, max }, material, ImGui::GetStyle().Alpha);
+    if(backdrop_added) {
+        mark_glass_host();
+    }
+    else {
+        draw->AddRectFilled(min, max, to_u32(theme::surface), theme::radius::window);
+    }
     draw->AddRect(min, max, to_u32(theme::border_window), theme::radius::window);
 
     const ImRect bar { min, ImVec2 { max.x, min.y + theme::space::title_h } };

@@ -42,6 +42,11 @@ void button::set_enabled(bool enabled) noexcept
     m_enabled = enabled;
 }
 
+void button::set_tone(button_tone tone) noexcept
+{
+    m_tone = tone;
+}
+
 void button::set_label(std::string_view label)
 {
     m_label.assign(label.begin(), label.end());
@@ -76,9 +81,11 @@ void button::update(const char* label)
     const float hover_t = m_hover.step();
     const float press_t = m_press.step();
 
-    const ImVec4 hover_col = kit::paint::lerp(theme::surface_soft, theme::accent_primary, 0.35f * hover_t);
-    const ImVec4 fill = kit::paint::lerp(hover_col, theme::accent_pressed, press_t);
-    const ImVec4 text_col = kit::paint::lerp(theme::text_primary, theme::text_on_accent, press_t);
+    const bool warning = m_tone == button_tone::warning;
+    const ImVec4 hover_col = warning ? kit::paint::lerp(theme::surface_soft, theme::text_warning, 0.24f * hover_t)
+                                     : kit::paint::lerp(theme::surface_soft, theme::accent_primary, 0.35f * hover_t);
+    const ImVec4 fill = kit::paint::lerp(hover_col, warning ? theme::text_warning : theme::accent_pressed, press_t);
+    const ImVec4 text_col = kit::paint::lerp(theme::text_primary, warning ? theme::surface : theme::text_on_accent, press_t);
 
     const float scale = 1.f - 0.04f * press_t;
     const ImVec2 center { (bb.Min.x + bb.Max.x) * 0.5f, (bb.Min.y + bb.Max.y) * 0.5f };
@@ -93,7 +100,7 @@ void button::update(const char* label)
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
     draw->AddRectFilled(r_min, r_max, kit::paint::to_u32(fill), k_rounding);
-    draw->AddRect(r_min, r_max, kit::paint::to_u32(theme::accent_border), k_rounding);
+    draw->AddRect(r_min, r_max, kit::paint::to_u32(warning ? theme::text_warning : theme::accent_border), k_rounding);
 
     const char* text = label ? label : m_label.c_str();
     const bool has_text = text[0] != '\0';

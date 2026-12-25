@@ -33,6 +33,7 @@
 #include "ui/widgets/button.hxx"
 #include "ui/widgets/color_field.hxx"
 #include "ui/widgets/color_picker.hxx"
+#include "ui/widgets/confirm_dialog.hxx"
 #include "ui/widgets/item_group.hxx"
 #include "ui/widgets/list_item.hxx"
 #include "ui/widgets/list_view.hxx"
@@ -870,6 +871,55 @@ void tab_view_overflow_frame(scene_ctx& ctx)
     }
 }
 
+// A long page with a scrollbar crossfades to a short page without one. The outgoing page's scrollbar
+// must fade with its content, not sit at full opacity until the transition ends and vanish abruptly.
+void tab_view_scroll_fade_frame(scene_ctx& ctx)
+{
+    static tab_view tabs { "bench_scroll_fade_tabs", { 440.f, 220.f } };
+    static bool ready = false;
+    if(!ready) {
+        static const std::string_view k_labels[] = { "Long", "Short" };
+        tabs.set_tabs(k_labels);
+        ready = true;
+    }
+
+    begin_bench(ctx);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    tabs.begin();
+    if(tabs.begin_view(0)) {
+        for(int row = 0; row < 22; ++row) {
+            ImGui::Text("A scrollable row %02d, long enough to need the page scrollbar.", row);
+        }
+        tabs.end_view();
+    }
+    if(tabs.begin_view(1)) {
+        ImGui::TextUnformatted("Short page without a scrollbar.");
+        tabs.end_view();
+    }
+    tabs.end();
+    ctx.mark("tabs", ImRect { origin, ImVec2 { origin.x + 440.f, origin.y + 220.f } });
+    end_bench();
+
+    const int f = ctx.frame();
+    click_at(ctx, 30, tab_center(ctx.rect("tabs"), 1));
+    if(f == 25) {
+        ctx.capture("before");
+    }
+    else if(f == 36) {
+        ctx.capture("fade-early");
+    }
+    else if(f == 40) {
+        ctx.capture("fade-mid");
+    }
+    else if(f == 46) {
+        ctx.capture("fade-late");
+    }
+    else if(f == 80) {
+        ctx.capture("settled");
+        ctx.finish();
+    }
+}
+
 // list_view: the items replaced while a row is selected and another hovered (R5). The shot right after
 // must show both still lit, not fading in from nothing.
 void list_view_refresh_frame(scene_ctx& ctx)
@@ -1112,7 +1162,8 @@ void paint_window_frame(scene_ctx& ctx)
 
     ImGui::SetNextWindowPos(ImVec2 { 20.f, 20.f });
     ImGui::SetNextWindowSize(ImVec2 { 260.f, 150.f });
-    const ImRect title = paint::window_begin("##bench_window", "Nebula drift, with a name far too long for it", true);
+    // The chrome benchmark stays solid: it is the reference for the non-glass window look.
+    const ImRect title = paint::window_begin("##bench_window", "Nebula drift, with a name far too long for it", true, false);
     const ImRect slot = paint::close_button_rect(title);
     const tw::ui::kit::interaction pointer = tw::ui::kit::interact(slot, ImGui::GetID("##close"));
     close_hover.set(pointer.hovered);
@@ -1483,6 +1534,210 @@ void player_character_frame(scene_ctx& ctx)
         ctx.capture("open-mid");
     }
     else if(ctx.frame() == 80) {
+        ctx.capture("open");
+        ctx.finish();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glass backdrop scenes (smoke/gl_backdrop.cxx). The synthetic frame goes into the background draw
+// list before the overlay: below statics and windows, like the game frame in the real overlay. It
+// is deliberately sharp and saturated - large colour bands, 16 px checker strips and small text - so
+// the blur, tint and rounded mask are visible where the glass shows. Other scenes keep the plain
+// #1B1D21 clear colour.
+// ---------------------------------------------------------------------------------------------
+void draw_synthetic_backdrop(scene_ctx& ctx)
+{
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    const ImVec2 size = ctx.canvas();
+
+    draw->AddRectFilledMultiColor(ImVec2 { 0.f, 0.f },
+        size,
+        IM_COL32(18, 26, 54, 255),
+        IM_COL32(54, 18, 52, 255),
+        IM_COL32(10, 46, 48, 255),
+        IM_COL32(14, 30, 52, 255));
+
+    constexpr ImU32 k_bands[] = {
+        IM_COL32(238, 82, 58, 255),
+        IM_COL32(247, 186, 54, 255),
+        IM_COL32(68, 198, 140, 255),
+        IM_COL32(48, 164, 228, 255),
+        IM_COL32(128, 96, 224, 255),
+        IM_COL32(230, 84, 164, 255),
+        IM_COL32(244, 240, 226, 255),
+        IM_COL32(32, 194, 196, 255),
+    };
+    constexpr float k_band_w = 64.f;
+    for(int i = 0; static_cast<float>(i) * k_band_w < size.x; ++i) {
+        const float x0 = static_cast<float>(i) * k_band_w;
+        draw->AddRectFilled(ImVec2 { x0, 0.f }, ImVec2 { std::min(x0 + k_band_w, size.x), size.y }, k_bands[i % 8]);
+    }
+
+    // Dark rules cut the bands into blocks so neighbouring colours differ across the 10 px window rim.
+    for(int i = 0; i < 14; ++i) {
+        if((i & 1) != 0) {
+            const float y = static_cast<float>(i) * 64.f;
+            draw->AddRectFilled(ImVec2 { 0.f, y - 16.f }, ImVec2 { size.x, y + 16.f }, IM_COL32(8, 10, 16, 210));
+        }
+    }
+
+    // 16 px checks read as sharp black/white outside the glass and as a flat grey inside it.
+    const auto checker = [&](float top, float bottom, float cell) {
+        draw->AddRectFilled(ImVec2 { 0.f, top }, ImVec2 { size.x, bottom }, IM_COL32(8, 10, 14, 255));
+        for(int row = 0; top + static_cast<float>(row) * cell < bottom; ++row) {
+            for(int col = 0; static_cast<float>(col) * cell < size.x; ++col) {
+                if(((row + col) & 1) == 0) {
+                    const float x = static_cast<float>(col) * cell;
+                    const float y = top + static_cast<float>(row) * cell;
+                    draw->AddRectFilled(ImVec2 { x, y },
+                        ImVec2 { std::min(x + cell, size.x), std::min(y + cell, bottom) },
+                        IM_COL32(250, 248, 240, 255));
+                }
+            }
+        }
+    };
+    checker(256.f, 352.f, 16.f); // under the menu body - visible in its glass rim, sharp beyond the window
+    checker(608.f, 704.f, 16.f); // outside the menu, for the sharp/blurred comparison
+
+    const auto label = [&](float x, float y, const char* text, ImU32 color) {
+        const ImVec2 extent = ImGui::CalcTextSize(text);
+        draw->AddRectFilled(ImVec2 { x - 6.f, y - 3.f }, ImVec2 { x + extent.x + 6.f, y + extent.y + 3.f }, IM_COL32(8, 10, 16, 210));
+        draw->AddText(ImVec2 { x, y }, color, text);
+    };
+    label(24.f, 8.f, "SYNTHETIC BACKDROP / 1280x800 / GL BACKDROP REFERENCE", IM_COL32(250, 248, 240, 255));
+    label(24.f, 96.f, "The quick brown fox jumps over the lazy dog 0123456789", IM_COL32(250, 248, 240, 255));
+    label(24.f, 128.f, "Glass tint 0.90 blur 20 px / popup 0.94 blur 24 px", IM_COL32(215, 220, 228, 255));
+    label(24.f, 160.f, "ABCDEFGHIJKLMNOPQRSTUVWXYZ / abcdefghijklmnopqrstuvwxyz", IM_COL32(250, 248, 240, 255));
+    label(24.f, 196.f, "16 px checker under the menu glass at y 256..352", IM_COL32(215, 220, 228, 255));
+    label(24.f, 364.f, "Rounded corners cut the glass mask; outside stays sharp", IM_COL32(250, 248, 240, 255));
+    label(24.f, 396.f, "1234567890 !@#$%^&*() / [as-msz12] / sidewinder camera", IM_COL32(250, 248, 240, 255));
+    label(24.f, 428.f, "The nav column and the window rim are the visible glass", IM_COL32(215, 220, 228, 255));
+    label(24.f, 466.f, "Second text line for blur 20 / 24 px to smear into grey", IM_COL32(250, 248, 240, 255));
+    label(24.f, 500.f, "abcdefghijklmnopqrstuvwxyz", IM_COL32(250, 248, 240, 255));
+    label(24.f, 540.f, "0123456789", IM_COL32(250, 248, 240, 255));
+    label(24.f, 616.f, "OUTSIDE THE MENU - sharp checker 16 px and sharp text", IM_COL32(250, 248, 240, 255));
+    label(24.f, 712.f, "Synthetic background drawn into ImGui::GetBackgroundDrawList()", IM_COL32(215, 220, 228, 255));
+    label(24.f, 744.f, "The same overlay is drawn above it: statics, menu, popups", IM_COL32(215, 220, 228, 255));
+}
+
+void glass_window_setup(scene_ctx&)
+{
+    open_menu(0);
+}
+
+// A bare paint::window_begin chrome with no opaque content inside: the body is pure glass, so the
+// blur, tint and rounded mask are visible across the whole window (not only in the menu's 10 px rim,
+// where the opaque tab_view panel covers the rest of the body). Same call path as the menu itself.
+void draw_glass_probe()
+{
+    ImGui::SetNextWindowPos(ImVec2 { 820.f, 470.f });
+    ImGui::SetNextWindowSize(ImVec2 { 420.f, 290.f });
+    const ImRect title = paint::window_begin("##glass_probe", "GL backdrop probe");
+
+    ImGui::SetCursorScreenPos(ImVec2 { title.Min.x + 16.f, title.Max.y + 16.f });
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::text_primary);
+    ImGui::TextUnformatted("The body is pure glass: no opaque panel.");
+    ImGui::PopStyleColor();
+    ImGui::SetCursorScreenPos(ImVec2 { title.Min.x + 16.f, title.Max.y + 44.f });
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::text_secondary);
+    ImGui::TextUnformatted("Stripes, 16 px checker and text blur under it.");
+    ImGui::PopStyleColor();
+    ImGui::SetCursorScreenPos(ImVec2 { title.Min.x + 16.f, title.Max.y + 72.f });
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::text_secondary);
+    ImGui::TextUnformatted("Corners clear the backdrop: rounded-SDF mask.");
+    ImGui::PopStyleColor();
+
+    ImGui::End();
+}
+
+void glass_window_frame(scene_ctx& ctx)
+{
+    draw_synthetic_backdrop(ctx);
+    tw::smoke::draw_overlay(ctx);
+    const int f = ctx.frame();
+    if(f == 40) {
+        ctx.capture("idle");
+    }
+    if(f >= 41) {
+        draw_glass_probe();
+    }
+    if(f == 80) {
+        ctx.capture("probe");
+        ctx.finish();
+    }
+}
+
+// A real menu (Player tab) with its real track context popup above it. After the popup has settled,
+// a click on the menu's title bar - outside the popup - dismisses it; close-mid catches the fade while
+// the popup still has to render on top, even though the click brought the menu window to the front.
+void glass_popup_frame(scene_ctx& ctx)
+{
+    draw_synthetic_backdrop(ctx);
+    tw::smoke::draw_overlay(ctx);
+
+    const int f = ctx.frame();
+    click_at(ctx, 40, first_track(ctx), ImGuiMouseButton_Right);
+    if(f == 47) {
+        ctx.capture("open-mid");
+    }
+    else if(f == 75) {
+        ctx.capture("open");
+    }
+
+    const ImVec2 title_click { k_menu_pos.x + k_menu_size.x * 0.5f, k_menu_pos.y + 16.f };
+    click_at(ctx, 76, title_click);
+    if(f == 80) {
+        ctx.capture("close-mid");
+    }
+    else if(f == 82) {
+        ctx.capture("close-late");
+    }
+    else if(f == 110) {
+        ctx.capture("closed");
+        // Hide the menu while its popup state is settled, then reopen it. The popup must stay gone:
+        // popup_menu::opened() treats a popup whose host stopped drawing it as orphaned.
+        tw::ui::plugins::interactive::menu::set_visible(false);
+    }
+    else if(f == 128) {
+        tw::ui::plugins::interactive::menu::set_visible(true);
+    }
+    else if(f == 150) {
+        ctx.capture("reopened-no-popup");
+        ctx.finish();
+    }
+}
+
+void glass_edge_setup(scene_ctx&)
+{
+    // The Player tab grows the menu to its content width (1020 px at the stand font), so set that
+    // size and put the grown menu flush against the right and bottom canvas edges. The Character
+    // popup then opens from a button near the bottom and has to clamp itself above the anchor,
+    // still inside the viewport.
+    constexpr ImVec2 k_player_menu_size { 1020.f, 560.f };
+    tw::ui::overlay_config::set_menu_pos(ImVec2 { k_module_canvas.x - k_player_menu_size.x, k_module_canvas.y - k_player_menu_size.y });
+    tw::ui::overlay_config::set_menu_size(k_player_menu_size);
+    menu::show_tab(2);
+}
+
+void glass_edge_frame(scene_ctx& ctx)
+{
+    draw_synthetic_backdrop(ctx);
+    tw::smoke::draw_overlay(ctx);
+
+    const ImRect playlists = ctx.window("##list");
+    const ImRect tracks = ctx.window("##qp_tracks");
+    const ImVec2 character_btn { playlists.Min.x + 60.f, (std::max)(playlists.Max.y, tracks.Max.y) + ImGui::GetStyle().ItemSpacing.y + 14.f };
+
+    const int f = ctx.frame();
+    click_at(ctx, 40, character_btn);
+    if(f == 20) {
+        ctx.capture("menu-at-edge");
+    }
+    else if(f == 47) {
+        ctx.capture("open-mid");
+    }
+    else if(f == 80) {
         ctx.capture("open");
         ctx.finish();
     }
@@ -2101,6 +2356,87 @@ void menu_dynamic_frame(scene_ctx& ctx)
     }
 }
 
+// The shared approval dialog over the menu. The background tab is Skins only because smoke_test does
+// not link the Lua UI; the real dialog is drawn from the Scripts page. The old stock-ImGui baseline
+// is in git history (fa63ab9) and Temp/ui-approval-baseline/approval-modal-baseline.png.
+confirm_dialog g_approval { "approval_modal" };
+confirm_dialog g_approval_cancel { "approval_modal_cancel" };
+
+confirm_content approval_modal_content()
+{
+    return confirm_content {
+        "SCRIPT PERMISSION",
+        "Enable Direct3D script?",
+        "This script requests direct access to the Direct3D 9 device.",
+        "A script error can disrupt rendering or crash the game.",
+        "Script",
+        "3d_tweaks.lua",
+        "SHA-256",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "Enable Direct3D",
+        "Cancel",
+    };
+}
+
+void approval_modal_setup(scene_ctx&)
+{
+    open_menu(0);
+    g_approval.open();
+}
+
+void approval_modal_frame(scene_ctx& ctx)
+{
+    tw::smoke::draw_overlay(ctx);
+
+    (void)g_approval.update(approval_modal_content());
+
+    if(ctx.frame() == 30) {
+        ctx.capture("idle");
+        const ImRect card = ctx.window("confirm_dialog");
+        if(card.GetWidth() > 0.f) {
+            ctx.mouse_move(ImVec2 { card.Max.x - 94.f, card.Max.y - 42.f });
+        }
+    }
+    if(ctx.frame() == 70) {
+        ctx.capture("hover-enable");
+    }
+    if(ctx.frame() == 72) {
+        ctx.mouse_button(ImGuiMouseButton_Left, true);
+    }
+    if(ctx.frame() == 74) {
+        ctx.mouse_button(ImGuiMouseButton_Left, false);
+    }
+    if(ctx.frame() == 80) {
+        ctx.capture("confirmed");
+        ctx.finish();
+    }
+}
+
+void approval_modal_cancel_setup(scene_ctx&)
+{
+    open_menu(0);
+    g_approval_cancel.open();
+}
+
+void approval_modal_cancel_frame(scene_ctx& ctx)
+{
+    tw::smoke::draw_overlay(ctx);
+    (void)g_approval_cancel.update(approval_modal_content());
+
+    if(ctx.frame() == 8) {
+        ctx.key(ImGuiKey_Escape, true);
+    }
+    if(ctx.frame() == 10) {
+        ctx.key(ImGuiKey_Escape, false);
+    }
+    if(ctx.frame() == 30) {
+        if(!g_approval_cancel.opened()) {
+            ctx.capture("cancelled");
+        }
+        ctx.finish();
+    }
+}
+
 const scene k_scenes[] = {
     { "button", "labelled button through hover/press/release", k_bench_canvas, nullptr, &button_frame },
     { "button-icon", "icon-only button through hover/press/release", k_bench_canvas, nullptr, &button_icon_frame },
@@ -2121,6 +2457,7 @@ const scene k_scenes[] = {
     { "slider-escape", "press jumps to the pointer, drag, Escape, release, label click", k_bench_canvas, nullptr, &slider_escape_frame },
     { "tab-view-back", "back to the page being left, mid-transition", k_bench_canvas, nullptr, &tab_view_back_frame },
     { "tab-view-overflow", "long labels and more tabs than fit; wheel over the column", k_bench_canvas, nullptr, &tab_view_overflow_frame },
+    { "tab-view-scroll-fade", "a long page's scrollbar crossfades out to a short page", k_bench_canvas, nullptr, &tab_view_scroll_fade_frame },
     { "list-view-refresh", "items replaced under a selection and a hover", k_bench_canvas, nullptr, &list_view_refresh_frame },
     { "disabled", "disabled button, toggle, strip; toggle hover and press", k_bench_canvas, nullptr, &disabled_frame },
     { "form-controls", "ui/form: every kind on a script page; click toggle, choice, button", ImVec2 { 480.f, 720.f }, nullptr, &form_controls_frame },
@@ -2150,6 +2487,12 @@ const scene k_scenes[] = {
     { "player-rows", "track row hover and selection", k_module_canvas, &menu_player_setup, &player_rows_frame },
     { "player-context", "track context menu: Character, Tags, Mods", k_module_canvas, &menu_player_setup, &player_context_frame },
     { "player-character", "default character popup", k_module_canvas, &menu_player_setup, &player_character_frame },
+    { "glass-window", "menu and a bare chrome probe over the synthetic striped background", k_module_canvas, &glass_window_setup, &glass_window_frame },
+    { "glass-popup", "context popup over the real Player menu; dismiss-click close-mid", k_module_canvas, &menu_player_setup, &glass_popup_frame },
+    { "glass-edge", "menu at the right/bottom edge and its Character popup, clamped", k_module_canvas, &glass_edge_setup, &glass_edge_frame },
+    { "glass-disabled", "same as glass-window with no backdrop backend: solid fill", k_module_canvas, &glass_window_setup, &glass_window_frame, false },
+    { "approval-modal", "approval dialog over the menu: idle, hover-Enable, confirmed", k_module_canvas, &approval_modal_setup, &approval_modal_frame },
+    { "approval-modal-cancel", "Escape cancels the approval dialog and closes it", k_module_canvas, &approval_modal_cancel_setup, &approval_modal_cancel_frame },
 };
 } // namespace
 

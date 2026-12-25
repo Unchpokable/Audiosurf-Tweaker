@@ -19,6 +19,7 @@
 #include "ui/plugins/interactive/menu.hxx"
 #include "ui/theme.hxx"
 #include "ui/widgets/button.hxx"
+#include "ui/widgets/confirm_dialog.hxx"
 #include "ui/widgets/toggle.hxx"
 
 #include <imgui.h>
@@ -29,6 +30,8 @@ namespace paint = tw::ui::kit::paint;
 namespace theme = tw::ui::theme;
 
 using tw::ui::widgets::button;
+using tw::ui::widgets::confirm_content;
+using tw::ui::widgets::confirm_dialog;
 using tw::ui::widgets::toggle;
 
 struct approval_prompt {
@@ -43,11 +46,11 @@ constexpr float k_toggle_w = 40.f;
 constexpr float k_button_w = 72.f;
 constexpr float k_control_h = 22.f;
 constexpr float k_gap = 4.f;
-constexpr float k_approval_wrap_width = 420.f;
 constexpr float k_min_draw_timing_ms = 0.0005f;
 
 int g_tab_handle = -1;
 bool g_show_profiler = false;
+confirm_dialog g_approval_dialog { "lua_approval" };
 
 // One set of controls per script row, indexed by row. Kept alive across frames because each widget
 // owns its own hover/press animation - rebuilding them per frame would freeze a thumb mid-slide.
@@ -71,7 +74,6 @@ button g_profiler_button { "lua_scripts_profiler", ImVec2 { k_button_w, k_contro
 button g_profiler_back_button { "lua_profiler_back", ImVec2 { 120.f, k_control_h } };
 
 std::optional<approval_prompt> g_approval_prompt;
-bool g_open_approval_prompt = false;
 
 // The row being dragged to a new place in the run order, by script id; -1 when nothing is. A drag
 // only lives while the tab is drawn every frame: g_drag_frame is the last frame it was, and a drag the
@@ -468,7 +470,7 @@ void draw_row(tw::lua::script& script, std::size_t index, float width)
         const bool enabled = tw::lua::registry::set_enabled(script.id, enable);
         if(enable && !enabled && !script.approval_candidate.empty() && !script.failed) {
             g_approval_prompt = approval_prompt { script.id, script.file, script.approval_candidate };
-            g_open_approval_prompt = true;
+            g_approval_dialog.open();
         }
     }
 
@@ -599,41 +601,35 @@ void drop_target(std::span<const ImVec2> spans, float left, float width)
 
 void draw_approval()
 {
-    constexpr auto title = "Enable Direct3D script?";
-    if(std::exchange(g_open_approval_prompt, false)) {
-        ImGui::OpenPopup(title);
-    }
     if(!g_approval_prompt) {
         return;
     }
 
-    bool open = true;
-    if(ImGui::BeginPopupModal(title, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
-        const auto& prompt = *g_approval_prompt;
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + k_approval_wrap_width);
-        ImGui::TextUnformatted(prompt.file.c_str());
-        ImGui::Spacing();
-        ImGui::TextUnformatted("This script requests direct access to the Direct3D 9 device. "
-                               "A script error can disrupt rendering or crash the game.");
-        ImGui::Spacing();
-        ImGui::TextWrapped("SHA-256 %s", prompt.hash.c_str());
-        ImGui::PopTextWrapPos();
+    const auto& prompt = *g_approval_prompt;
+    constexpr confirm_content content {
+        "SCRIPT PERMISSION",
+        "Enable Direct3D script?",
+        "This script requests direct access to the Direct3D 9 device.",
+        "A script error can disrupt rendering or crash the game.",
+        "Script",
+        {},
+        "SHA-256",
+        {},
+        "Enable Direct3D",
+        "Cancel",
+    };
+    confirm_content filled = content;
+    filled.detail = prompt.file;
+    filled.hash = prompt.hash;
 
-        if(ImGui::Button("Cancel")) {
-            ImGui::CloseCurrentPopup();
-            open = false;
+    const confirm_dialog::result result = g_approval_dialog.update(filled);
+    if(result == confirm_dialog::result::confirm) {
+        if(const auto* script = tw::lua::registry::find(prompt.id); script != nullptr && script->file == prompt.file) {
+            (void)tw::lua::registry::set_enabled(prompt.id, true, prompt.hash);
         }
-        ImGui::SameLine();
-        if(ImGui::Button("Enable")) {
-            if(const auto* script = tw::lua::registry::find(prompt.id); script != nullptr && script->file == prompt.file) {
-                (void)tw::lua::registry::set_enabled(prompt.id, true, prompt.hash);
-            }
-            ImGui::CloseCurrentPopup();
-            open = false;
-        }
-        ImGui::EndPopup();
+        g_approval_prompt.reset();
     }
-    if(!open || !ImGui::IsPopupOpen(title)) {
+    else if(result == confirm_dialog::result::cancel) {
         g_approval_prompt.reset();
     }
 }

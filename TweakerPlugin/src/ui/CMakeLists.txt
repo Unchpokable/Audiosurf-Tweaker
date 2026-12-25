@@ -16,6 +16,7 @@ add_library(tweaker_ui STATIC
     gpu_texture.cxx
     texture_cache.cxx
     image/svg.cxx
+    backdrop.cxx
     kit/anim.cxx
     kit/interact.cxx
     kit/paint.cxx
@@ -28,6 +29,7 @@ add_library(tweaker_ui STATIC
     widgets/list_view.cxx
     widgets/tab_view.cxx
     widgets/item_group.cxx
+    widgets/confirm_dialog.cxx
     widgets/popup_menu.cxx
     widgets/color_picker.cxx
     widgets/color_field.cxx

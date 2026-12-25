@@ -21,6 +21,8 @@ state_scope::state_scope(IDirect3DDevice9* device) noexcept
     , m_count(0)
     , m_blob_used(0)
     , m_complete(true)
+    , m_viewport_saved(false)
+    , m_scissor_saved(false)
 {
 }
 
@@ -443,9 +445,84 @@ void state_scope::indices(IDirect3DIndexBuffer9* buffer) noexcept
     bind_object(kind::indices, 0, current, buffer);
 }
 
+bool state_scope::capture_viewport() noexcept
+{
+    if(m_viewport_saved) {
+        return true;
+    }
+
+    if(m_device == nullptr) {
+        m_complete = false;
+        return false;
+    }
+
+    // Unconditional, unlike viewport(): the target change this precedes is about to replace the
+    // viewport, so an equal value is not a no-op. Being ahead of the targets in the entry list is
+    // what makes reverse restore put the original back after them.
+    return save_viewport_if_changed(nullptr);
+}
+
+bool state_scope::capture_scissor() noexcept
+{
+    if(m_scissor_saved) {
+        return true;
+    }
+
+    if(m_device == nullptr) {
+        m_complete = false;
+        return false;
+    }
+
+    // Unconditional, like capture_viewport(): SetRenderTarget resets the scissor rectangle to the
+    // new surface, so the current one has to be in the entry list before the target write.
+    std::uint16_t offset = 0;
+    void* saved = reserve(sizeof(RECT), offset);
+    if(saved == nullptr) {
+        return false;
+    }
+
+    if(FAILED(m_device->GetScissorRect(static_cast<RECT*>(saved)))) {
+        m_complete = false;
+        m_blob_used = offset;
+        return false;
+    }
+
+    entry* pushed = push(kind::scissor_rect);
+    if(pushed == nullptr) {
+        m_blob_used = offset;
+        return false;
+    }
+
+    pushed->blob = offset;
+    m_scissor_saved = true;
+
+    return true;
+}
+
 void state_scope::viewport(const D3DVIEWPORT9& viewport) noexcept
 {
-    if(m_device != nullptr && save_viewport_if_changed(&viewport) && FAILED(m_device->SetViewport(&viewport))) {
+    if(m_device == nullptr) {
+        return;
+    }
+
+    if(m_viewport_saved) {
+        // The original viewport is already recorded ahead of every target change, so this call has
+        // nothing to save: it only changes what the pass draws with, and restore() still ends with
+        // the recorded original. Reading the current value keeps an equal request free.
+        D3DVIEWPORT9 current {};
+        if(FAILED(m_device->GetViewport(&current))) {
+            m_complete = false;
+            return;
+        }
+        if(std::memcmp(&current, &viewport, sizeof(D3DVIEWPORT9)) == 0) {
+            return;
+        }
+    }
+    else if(!save_viewport_if_changed(&viewport)) {
+        return;
+    }
+
+    if(FAILED(m_device->SetViewport(&viewport))) {
         m_complete = false;
     }
 }
@@ -453,7 +530,7 @@ void state_scope::viewport(const D3DVIEWPORT9& viewport) noexcept
 void state_scope::save_viewport() noexcept
 {
     if(m_device != nullptr) {
-        save_viewport_if_changed(nullptr);
+        capture_viewport();
     }
 }
 
@@ -483,8 +560,62 @@ bool state_scope::save_viewport_if_changed(const D3DVIEWPORT9* wanted) noexcept
     }
 
     pushed->blob = offset;
+    m_viewport_saved = true;
 
     return true;
+}
+
+void state_scope::scissor_rect(const RECT& rect) noexcept
+{
+    if(m_device == nullptr) {
+        return;
+    }
+
+    if(m_scissor_saved) {
+        // As with the viewport, the original scissor rectangle is already recorded ahead of every
+        // target change, so this call has nothing to save.
+        RECT current {};
+        if(FAILED(m_device->GetScissorRect(&current))) {
+            m_complete = false;
+            return;
+        }
+        if(std::memcmp(&current, &rect, sizeof(RECT)) != 0) {
+            if(FAILED(m_device->SetScissorRect(&rect))) {
+                m_complete = false;
+            }
+        }
+        return;
+    }
+
+    std::uint16_t offset = 0;
+    void* saved = reserve(sizeof(RECT), offset);
+    if(saved == nullptr) {
+        return;
+    }
+
+    if(FAILED(m_device->GetScissorRect(static_cast<RECT*>(saved)))) {
+        m_complete = false;
+        m_blob_used = offset;
+        return;
+    }
+
+    if(std::memcmp(saved, &rect, sizeof(RECT)) == 0) {
+        m_blob_used = offset;
+        return;
+    }
+
+    entry* pushed = push(kind::scissor_rect);
+    if(pushed == nullptr) {
+        m_blob_used = offset;
+        return;
+    }
+
+    pushed->blob = offset;
+    m_scissor_saved = true;
+
+    if(FAILED(m_device->SetScissorRect(&rect))) {
+        m_complete = false;
+    }
 }
 
 void state_scope::constants(kind entry_kind, UINT first_register, std::span<const float> values, constant_restore restore) noexcept
@@ -568,6 +699,19 @@ void state_scope::render_target(DWORD index, IDirect3DSurface9* surface) noexcep
         return;
     }
 
+    if(current == surface) {
+        release_object(current);
+        return;
+    }
+
+    // SetRenderTarget resets the viewport and the scissor rectangle to the new surface, so the
+    // game's are captured before the write loses them. An unchanged target returns above and
+    // records nothing.
+    if(!capture_viewport() || !capture_scissor()) {
+        release_object(current);
+        return;
+    }
+
     bind_object(kind::render_target, index, current, surface);
 }
 
@@ -584,6 +728,17 @@ void state_scope::depth_stencil(IDirect3DSurface9* surface) noexcept
     if(FAILED(read) && read != D3DERR_NOTFOUND) {
         release_object(current);
         m_complete = false;
+        return;
+    }
+
+    if(current == surface) {
+        release_object(current);
+        return;
+    }
+
+    // A depth change is a target change too: capture both rectangles before it.
+    if(!capture_viewport() || !capture_scissor()) {
+        release_object(current);
         return;
     }
 
@@ -616,6 +771,8 @@ void state_scope::restore() noexcept
     if(m_device == nullptr) {
         m_count = 0;
         m_blob_used = 0;
+        m_viewport_saved = false;
+        m_scissor_saved = false;
         return;
     }
 
@@ -643,6 +800,10 @@ void state_scope::restore() noexcept
 
         case kind::viewport:
             m_device->SetViewport(reinterpret_cast<const D3DVIEWPORT9*>(&m_blob[one.blob]));
+            break;
+
+        case kind::scissor_rect:
+            m_device->SetScissorRect(reinterpret_cast<const RECT*>(&m_blob[one.blob]));
             break;
 
         case kind::stream_source: {
@@ -676,5 +837,7 @@ void state_scope::restore() noexcept
 
     m_count = 0;
     m_blob_used = 0;
+    m_viewport_saved = false;
+    m_scissor_saved = false;
 }
 } // namespace tw::framework::d3d9

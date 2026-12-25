@@ -42,10 +42,12 @@ lua_ui, sky_*
 | `TweakerPlugin/src/ui/kit/interact.hxx\|.cxx` | `interact`, `hovering`, `fade_disabled` |
 | `TweakerPlugin/src/ui/kit/paint.hxx\|.cxx` | Рецепты отрисовки |
 | `TweakerPlugin/src/ui/widgets/*.hxx\|.cxx` | Виджеты |
+| `TweakerPlugin/src/ui/widgets/confirm_dialog.*` | Модальный confirm-dialog (`approval-modal`): scrim, карточка, warning-tone, Copy/Cancel/Enable |
 | `TweakerPlugin/src/ui/form/form.hxx\|.cxx` | Форма: страница контролов из данных (вкладки скриптов) |
 | `TweakerPlugin/src/ui/plugins/interactive/menu.*` | Меню: окно, вкладки Skins / Tweaks / Settings, редактор темы |
 | `TweakerPlugin/src/ui/plugins/interactive/player.*` | Вкладка Quick Player (свой список треков на `kit`) |
 | `TweakerPlugin/src/lua/lua_ui.cxx` | Вкладка Scripts (строки скриптов на `kit`) |
+| `TweakerPlugin/src/lua/lua_profiler_ui.cxx` | Подэкран Profiler во вкладке Scripts: виджеты/kit, raw ImGui-таблицы метрик и тултипы |
 | `TweakerPlugin/src/skybox/sky_ui.cxx`, `sky_panel.cxx` | Вкладка Skybox и панель параметров неба |
 | `TweakerPlugin/src/ui/image/svg.hxx\|.cxx` | SVG-иконки (LunaSVG), см. раздел ниже |
 | `TweakerPlugin/src/ui/gpu_texture.hxx\|.cxx` | Единственная точка подключения рендер-бэкенда для текстур |
@@ -55,6 +57,20 @@ lua_ui, sky_*
 `ui/kit/` и `ui/widgets/` — в `tweaker_ui`, без PCH: эту библиотеку линкует и DLL, и `smoke_test`. Вкладки
 Scripts и Skybox и панель неба живут в самой DLL (им нужны `lua/` и `skybox/`), в `tweaker_ui` их нет, и
 регистрируются через `menu::add_extra_tab`.
+
+Подэкран **Profiler** (`lua_profiler_ui.cxx`) — часть страницы Scripts, а не отдельная вкладка.
+Кнопки, слайдер, список, попап, график и строки скриптов собраны из виджетов/`kit`; таблицы
+метрик намеренно используют ImGui для раскладки столбцов (оформление — из темы; см.
+`Docs/Internal/Plans/Features/LuaD3D/lua-performance-profiler.md:479-489`). Его тултипы пока
+сырые ImGui и входят в общий будущий переход на `paint::tooltip`. Стенд `smoke_test` его не видит:
+это DLL-only подэкран, проверка — в игре.
+
+Модальный диалог подтверждения Direct3D (`lua_ui.cxx::draw_approval()`) теперь рисуется общим
+`ui/widgets/confirm_dialog`: скрытый chrome у ImGui-modal'а, свой scrim/карточка, warning-плитка,
+well'ы имени/полного SHA-256, `Copy`, `Cancel` и `Enable Direct3D` с `button_tone::warning`.
+`Esc`/X/`Cancel` отменяют, `Enter` не подтверждает, клик по фону игнорируется. Старый стоковый
+baseline (`approval-modal-baseline`) остался в истории `fa63ab9`/`Temp/ui-approval-baseline/`.
+Сцены — `approval-modal` и `approval-modal-cancel`; правила и доводка — `ui-overhaul-plan.md` §14.
 
 ---
 
@@ -308,8 +324,8 @@ namespace paint = tw::ui::kit::paint;
 |---|---|---|
 | `lerp`, `to_u32`, `apply_style_alpha`, `resolve_size` | смешение, цвет с альфой стиля, размер «0 = по умолчанию» | все |
 | `row_background(draw, min, max, hover_t, select_t)` | карточка строки: `surface_row` → `surface_row_hover` → `accent_selected` с рамкой, `radius::row`; выбранная под указателем не меняется; зазор — раскладка вызывающего | `list_item`, `list_view`, треки, скрипты |
-| `scroll_body_begin(id, size, padding, rounding, flags)` / `scroll_body_end()` | область с прокруткой: child на `surface`, рамка `border`, отступ из `space`; `end` — всегда | `list_view`, треки, тело панели неба, контент `tab_view` |
-| `window_begin(name, title, closable)` → прямоугольник заголовка | `Begin` окна оверлея и его хром: тело `surface`, рамка `border_window`, `radius::window`, заголовок `title_h` с многоточием; закрывать `ImGui::End()` | меню, панель неба |
+| `scroll_body_begin(id, size, padding, rounding, flags)` / `scroll_body_end()` | область с прокруткой: child на `surface`, рамка `border`, отступ из `space`; под glass-host `ChildBg` прозрачный (видно стекло хоста), иначе `surface`; `end` — всегда | `list_view`, треки, тело панели неба, контент `tab_view` |
+| `window_begin(name, title, closable)` → прямоугольник заголовка | `Begin` окна оверлея и его хром: тело стекло (`backdrop::add`, иначе `surface`), рамка `border_window`, `radius::window`, заголовок `title_h` с многоточием; закрывать `ImGui::End()` | меню, панель неба |
 | `close_button_rect(title)` / `close_button(draw, slot, hover_t)` | крестик в конце заголовка: где он (для `interact`) и как выглядит | панель неба |
 | `resize_grip_rect(window_max)` / `resize_grip(draw, window_max)` | уголок ресайза — две дуги, концентричные углу окна | меню |
 | `label_row(label, control)` → прямоугольник текста | подпись по центру строки высотой `max(контрол, строка)`, с многоточием; курсор — у правого края под контрол его настоящего размера | Tweaks, Settings, Skybox, Mods |
@@ -326,6 +342,14 @@ namespace paint = tw::ui::kit::paint;
 
 Рецепт с состоянием не заводится: крестик и уголок — пара «прямоугольник для `interact`» + «рисунок по `t`»,
 `channel` держит вызывающий. `paint` от `anim` не зависит.
+
+**Стекло под контентом (Ф2a).** `window_begin` и `popup_menu` после успешного `backdrop::add`
+зовут `paint::mark_glass_host()` (frame-stamped host текущего `ImGuiWindow`). `tab_view::begin`
+и `scroll_body_begin` спрашивают `paint::surface_over_glass()` (обход `ParentWindow`) и под
+glass-host не рисуют непрозрачную заливку (`surface_muted`/`surface`) — виден уже существующий
+blur окна/попапа; новых backdrop-callback'ов нет. Вне glass-host (`effects=off`, bench,
+`glass-disabled`) — прежний solid. Строки/карточки/поля остаются плотными; `text_muted` на
+window glass нужно проверять на контраст в игре (§17 плана).
 
 ---
 
@@ -924,7 +948,9 @@ build\x86-release\bin\tweaker_ui_smoke.exe --compare <до> <после> [--diff
 событий формы: то, что картинка иначе не показала бы), и `item-group-fill`. Динамические вкладки меню —
 `menu-dynamic-tabs` (раскадровка: добавление под выбранной, удаление выбранной, переименование и приглушение,
 повторная отправка того же списка изнутри страницы, рост окна под широкую страницу). Модульные — статика оверлея, вкладки меню, офлайн,
-переход вкладок, строки треков, меню трека, попап персонажа. Полный список — `--list`.
+переход вкладок, строки треков, меню трека, попап персонажа. `approval-modal` и
+`approval-modal-cancel` — confirm-dialog подтверждения Direct3D (см. §14 плана). Полный
+список — `--list`.
 
 **Чего стенд не видит:** вкладки Scripts и Skybox и панель неба живут в DLL. Их строки и хром — рецепты
 `paint`, которые стенд снимает напрямую; собранные вкладки проверяются в игре.
@@ -965,3 +991,6 @@ build\x86-release\bin\tweaker_ui_smoke.exe --compare <до> <после> [--diff
 | Попап сразу закрывается после открытия | Открывающий клик попал в закрытие (пропуск кадра встроен); `close()` в том же кадре |
 | Попап ловит клики во время исчезновения | После закрытия должен стоять `NoInputs` |
 | Кнопки «мёртвые» / чужой hit-test | Коллизия `id`; забытый `PushID`/`PopID`; выключено через `set_enabled` или `BeginDisabled` |
+| После glass-backdrop пропал весь контент ImGui (виден только blur) / Release AV в драйвере | `DrawPrimitiveUP` обнуляет stream 0; каждый UP-вызов внутри callback обязан пройти через `state_scope.stream_source(0, nullptr, 0, 0)` до draw (см. `overlay_glass::prepare_draw_primitive_up`) |
+| Сцены стенда вдруг идут по 20–30 с | Проверить `CMAKE_BUILD_TYPE` в `build/x86-release/CMakeCache.txt`: это должен быть **Release**; после сброса кэша CMake мог оставить Debug. Перезапустить `cmake --preset x86-release`; в `CMakeLists.txt` теперь есть guard |
+| Скроллбар старой страницы `tab_view` не гаснет при crossfade, а текст гаснет | ImGui рисует скроллбар во время `BeginChild`; `Style.Alpha` должен быть на стеке **до** `BeginChild` и сниматься только в `end_view()`. Сцена `tab-view-scroll-fade` |
