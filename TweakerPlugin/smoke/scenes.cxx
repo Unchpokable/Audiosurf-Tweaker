@@ -2306,6 +2306,55 @@ void menu_dynamic_frame(scene_ctx& ctx)
     }
 }
 
+// Baseline of the stock approval dialog currently opened from Scripts for a Direct3D script. The
+// body mirrors lua_ui.cxx::draw_approval() while it is still raw ImGui, so a future shared modal
+// can replace it with a visible before/after in the stand. The background tab is Skins only because
+// smoke_test does not link the Lua UI; the real dialog is drawn over the Scripts page.
+void approval_modal_setup(scene_ctx&)
+{
+    open_menu(0);
+}
+
+void approval_modal_frame(scene_ctx& ctx)
+{
+    tw::smoke::draw_overlay(ctx);
+
+    constexpr auto title = "Enable Direct3D script?";
+    if(ctx.frame() == 4) {
+        ImGui::OpenPopup(title);
+    }
+
+    bool open = true;
+    if(ImGui::BeginPopupModal(title, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        constexpr auto file = "3d_tweaks.lua";
+        constexpr auto hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 420.f);
+        ImGui::TextUnformatted(file);
+        ImGui::Spacing();
+        ImGui::TextUnformatted("This script requests direct access to the Direct3D 9 device. "
+                               "A script error can disrupt rendering or crash the game.");
+        ImGui::Spacing();
+        ImGui::TextWrapped("SHA-256 %s", hash);
+        ImGui::PopTextWrapPos();
+
+        if(ImGui::Button("Cancel")) {
+            ImGui::CloseCurrentPopup();
+            open = false;
+        }
+        ImGui::SameLine();
+        if(ImGui::Button("Enable")) {
+            ImGui::CloseCurrentPopup();
+            open = false;
+        }
+        ImGui::EndPopup();
+    }
+
+    if(ctx.frame() == 40) {
+        ctx.capture("baseline");
+        ctx.finish();
+    }
+}
+
 const scene k_scenes[] = {
     { "button", "labelled button through hover/press/release", k_bench_canvas, nullptr, &button_frame },
     { "button-icon", "icon-only button through hover/press/release", k_bench_canvas, nullptr, &button_icon_frame },
@@ -2359,6 +2408,7 @@ const scene k_scenes[] = {
     { "glass-popup", "context popup over the real Player menu; dismiss-click close-mid", k_module_canvas, &menu_player_setup, &glass_popup_frame },
     { "glass-edge", "menu at the right/bottom edge and its Character popup, clamped", k_module_canvas, &glass_edge_setup, &glass_edge_frame },
     { "glass-disabled", "same as glass-window with no backdrop backend: solid fill", k_module_canvas, &glass_window_setup, &glass_window_frame, false },
+    { "approval-modal", "stock approval dialog opened from Scripts (current baseline)", k_module_canvas, &approval_modal_setup, &approval_modal_frame },
 };
 } // namespace
 

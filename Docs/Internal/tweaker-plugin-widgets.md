@@ -46,6 +46,7 @@ lua_ui, sky_*
 | `TweakerPlugin/src/ui/plugins/interactive/menu.*` | Меню: окно, вкладки Skins / Tweaks / Settings, редактор темы |
 | `TweakerPlugin/src/ui/plugins/interactive/player.*` | Вкладка Quick Player (свой список треков на `kit`) |
 | `TweakerPlugin/src/lua/lua_ui.cxx` | Вкладка Scripts (строки скриптов на `kit`) |
+| `TweakerPlugin/src/lua/lua_profiler_ui.cxx` | Подэкран Profiler во вкладке Scripts: виджеты/kit, raw ImGui-таблицы метрик и тултипы |
 | `TweakerPlugin/src/skybox/sky_ui.cxx`, `sky_panel.cxx` | Вкладка Skybox и панель параметров неба |
 | `TweakerPlugin/src/ui/image/svg.hxx\|.cxx` | SVG-иконки (LunaSVG), см. раздел ниже |
 | `TweakerPlugin/src/ui/gpu_texture.hxx\|.cxx` | Единственная точка подключения рендер-бэкенда для текстур |
@@ -55,6 +56,17 @@ lua_ui, sky_*
 `ui/kit/` и `ui/widgets/` — в `tweaker_ui`, без PCH: эту библиотеку линкует и DLL, и `smoke_test`. Вкладки
 Scripts и Skybox и панель неба живут в самой DLL (им нужны `lua/` и `skybox/`), в `tweaker_ui` их нет, и
 регистрируются через `menu::add_extra_tab`.
+
+Подэкран **Profiler** (`lua_profiler_ui.cxx`) — часть страницы Scripts, а не отдельная вкладка.
+Кнопки, слайдер, список, попап, график и строки скриптов собраны из виджетов/`kit`; таблицы
+метрик намеренно используют ImGui для раскладки столбцов (оформление — из темы; см.
+`Docs/Internal/Plans/Features/LuaD3D/lua-performance-profiler.md:479-489`). Его тултипы пока
+сырые ImGui и входят в общий будущий переход на `paint::tooltip`. Стенд `smoke_test` его не видит:
+это DLL-only подэкран, проверка — в игре.
+
+Модальный диалог подтверждения Direct3D (`lua_ui.cxx::draw_approval()`) пока остаётся сырым
+`BeginPopupModal` со стоковыми кнопками; его переделка в общий `confirm_dialog` и baseline-сцена
+`approval-modal` описаны в `ui-overhaul-plan.md` §14.
 
 ---
 
@@ -924,7 +936,8 @@ build\x86-release\bin\tweaker_ui_smoke.exe --compare <до> <после> [--diff
 событий формы: то, что картинка иначе не показала бы), и `item-group-fill`. Динамические вкладки меню —
 `menu-dynamic-tabs` (раскадровка: добавление под выбранной, удаление выбранной, переименование и приглушение,
 повторная отправка того же списка изнутри страницы, рост окна под широкую страницу). Модульные — статика оверлея, вкладки меню, офлайн,
-переход вкладок, строки треков, меню трека, попап персонажа. Полный список — `--list`.
+переход вкладок, строки треков, меню трека, попап персонажа. `approval-modal` — baseline
+стокового диалога подтверждения Direct3D (см. §14 плана). Полный список — `--list`.
 
 **Чего стенд не видит:** вкладки Scripts и Skybox и панель неба живут в DLL. Их строки и хром — рецепты
 `paint`, которые стенд снимает напрямую; собранные вкладки проверяются в игре.

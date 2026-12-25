@@ -856,8 +856,8 @@ bundle не поехал. При добавлении HUD-эффектов по�
 ### Ф2. Full B: все поверхности и родительский backdrop
 
 - `tab_view`/`scroll_body` опциональный материал/прозрачный ChildBg; `owner_id`/минимальный
-  реестр владельцев (полный `surface_id/parent_id` — в C); единый tooltip/модалка (или
-  обёртка); MSAA full-resolve путь; performance/degradation; стекло на дочернем элементе
+  реестр владельцев (полный `surface_id/parent_id` — в C); единый tooltip и общий
+  confirm-dialog (§14); MSAA full-resolve путь; performance/degradation; стекло на дочернем элементе
   (`glass-child`) и на BG-элементах (опционально, после стабильности окон).
 - **Выход:** любой официальный chrome может запросить backdrop; дочерний/попап видит родителя;
   панель неба и динамические вкладки не ломаются; MSAA on проходит; Reset/alt-tab; бюджет
@@ -868,7 +868,7 @@ bundle не поехал. При добавлении HUD-эффектов по�
 - `presence`; `menu::is_visible` vs `visible()`; закрытие меню/панели/попапа; сброс
   `MouseDrawCursor`; input gate не залипает.
 - `enter/exit/reflow`; reveal Scripts/form; pins/notefeed reflow; disabled/focus/fields;
-  tab slide/selection bar; tooltip/modal fade; optional window content offset.
+  tab slide/selection bar; tooltip/modal fade (§14); optional window content offset.
 - `motion=full|reduced`; сцены новых фаз; проверить `changed/committed`, ID, скрытые данные,
   `tw.hud.widget/occupied`; новые тайминги не ломают старые сцены.
 - **Выход:** пункты 1–8 таблицы §2.2 (9–10 — по возможности: рост/перестановки и скролл не
@@ -879,7 +879,8 @@ bundle не поехал. При добавлении HUD-эффектов по�
 
 - Material-токены/тени/elevation; закрыть тени отдельным clip/слоем (не ломая `glow_reach`);
   Semibold-иерархия, логотип, полоса вкладки; selected-row ink; светлые литералы/шахматка/пин;
-  пустые состояния; focus-ring; `color_picker` радиус; light-пресет/`apply_light`; per-mode
+  пустые состояния; approval modal (§14: warning/danger-tone, shadow, light); focus-ring;
+  `color_picker` радиус; light-пресет/`apply_light`; per-mode
   overrides и миграция; `Appearance` segmented; тесты/сцены тем и контраста.
 - **Выход:** dark 151 + новые сцены просмотрены (изменения ожидаемые и вблизи); light-сцены всех
   модулей; старый конфиг мигрирует без потери правок; «Default» — текущая тема; контрастная
@@ -976,3 +977,317 @@ fallback, 0 ошибок. `git diff --check` чистый.
 alt-tab/fullscreen/Reset, MSAA option, Steam F12, попапы/панель неба в реальном ImGui-цикле),
 дочерние поверхности/tooltip/модалка и MSAA-проверка в game, замеры стоимости, дальнейшие
 Ф3–Ф5 (motion, дизайн, light).
+
+---
+
+## 12. Аудит после обновлений ветки (25.12.2026)
+
+После merge `origin/Revive` (`9e9f63a`) и коммитов Direct3D/Lua в UI-слое появился **один новый
+потребитель** — `TweakerPlugin/src/lua/lua_profiler_ui.cxx` (подэкран Profiler внутри вкладки
+Scripts, не новая вкладка). Он использует `button`, `slider`, `list_view`, `popup_menu`,
+`kit::interact`, `kit::paint` и `theme`; новых raw-окон, `BeginChild`, raw-кнопок или raw-popup
+нет. Но появились **новые raw ImGui-места**:
+
+- 2 таблицы метрик (`ImGui::BeginTable`/`Table*`; единственные в дереве, намеренное исключение
+  по `lua-performance-profiler.md:479-489`) — в `kit`/`widgets` табличного рецепта пока нет;
+- 4 новых тултипа в Profiler + 1 у Rescan в `lua_ui.cxx` (всего тултипов теперь 15, было 10);
+- ~40 сырых text/layout-вызовов Profiler и новый `ImGui::IsItemHovered()` после
+  `g_rescan_button.update()` (лучше `g_rescan_button.hovered()`);
+- переключение Profiler ↔ Scripts (`g_show_profiler`) мгновенное; по решению от 25.12 Profiler
+  переезжает во вложенный горизонтальный `tab_view` внутри Scripts — см. §13 (после переезда
+  отдельный presence для него не нужен);
+- **Profiler UI не покрыт `smoke_test`** (DLL-only; сцен Profiler нет) — проверяется только
+  в игре.
+
+Это не требует менять backdrop-архитектуру: страница Profiler непрозрачна, а его `g_d3d_popup`
+уже использует `popup_menu` и получает orphan/topmost/glass автоматически. Profiler внесён в
+карту потребителей; в Ф3 — тултипы и hover-источник, в Ф4 — таблицы/график/типографика/
+light-тема и тестовый чек-лист; переезд на `tab_view` и горизонтальный режим — в §13.
+
+Полный инвентарь, ссылки и проверки — в
+[ui-usage-audit-2026-12-25.md](ui-usage-audit-2026-12-25.md). После пересборки текущего HEAD
+смоук: 53 сцены / 165 PNG, 0 failed (164 прежних снимка identical + новый
+`approval-modal-baseline`; сам диалог — §14).
+
+---
+
+## 13. Profiler — вложенный `tab_view` в Scripts и горизонтальный layout (решение 25.12.2026)
+
+Владелец уточнил: **Profiler остаётся внутри вкладки Scripts** — пользователь выбирает на
+верхнем навбаре `Scripts`, а уже там решает, что смотреть: список скриптов или Profiler.
+Поэтому Profiler — **вложенный горизонтальный `tab_view`** с двумя страницами
+(`Scripts | Profiler`), а не отдельная верхняя вкладка. Верхнее меню не меняется;
+горизонтальный layout нужен именно для этого вложенного таба. Продуктовый код ещё не менялся.
+
+### 13.1 Компоновка внутри Scripts
+
+```
+menu tab_view (вертикальная, как сейчас)
+└─ Scripts page (внешняя прокрутка)
+   ├─ draw_status() — общий статус Lua VM
+   └─ nested tab_view [horizontal, size = остаток высоты страницы]
+      ├─ tab "Scripts" → список строк скриптов, Rescan, drag-order, диагностика
+      └─ tab "Profiler" → график, выборки, таблицы, D3D-детали (lua_profiler_ui::draw)
+```
+
+- **Верхний `tab_view` не трогаем:** `Skybox`, `Scripts`, dynamic script tabs остаются на
+  месте; `Profiler` не добавляется в `menu::add_extra_tab`, `fixed_tab_labels()` не меняется,
+  порядок dynamic tabs и `tw.ui` не затрагивается. `g_tab_handle` в `lua_ui.cxx` остаётся
+  handle вкладки Scripts.
+- **Удаляем** `g_show_profiler`, `g_profiler_button` и `g_profiler_back_button`; страница
+  Scripts и страница Profiler — два `begin_view` одного вложенного `tab_view`. Кнопка/хоткей
+  «назад» больше не нужна: переключение делает сам `tab_view` (crossfade, hover/select,
+  disabled, keyed page ID).
+- **Общий статус** (`draw_status()`) остаётся над вложенным tab_view, чтобы он был видим и в
+  списке, и в Profiler (как сейчас). Если по макету статус лучше отдать только странице Scripts —
+  это меняет высоту вложенного tab_view; решить по снимку, по умолчанию общий.
+- **Без вложенного скролла.** Сейчас внешняя страница Scripts скроллится сама. Вложенный
+  `tab_view` создаёт свой `##content`/`##page`, поэтому:
+  - после общего статуса вычислять `avail = ImGui::GetContentRegionAvail()`; задавать
+    `tab_view.set_size(avail)` (ширина/высота — ровно остаток), рисовать его в этом остатке,
+    не добавляя внешних `Dummy`/отступов; тогда внешняя страница не имеет переполнения и не
+    показывает второй скролбар/колесо;
+  - скролл списка и Profiler — это `##page` вложенного `tab_view` (его обычное поведение);
+    при малой высоте (окно сжато/статус высок) внутренняя страница скроллится, а не ломает
+    раскладку; при `avail.y <= 0` — не рисовать tab_view (либо клампить минимальную высоту);
+  - **нельзя делать ранний `return` из середины страницы до `end_view/end`** (сейчас в
+    `lua_ui.cxx` есть ранние выходы при `count == 0` и т.п.): вынести содержимое Scripts в
+    `draw_scripts_page()` (с пустым состоянием внутри) и Profiler — в `draw_profiler_page()`;
+    `draw_tab()` всегда зовёт `begin()/begin_view(0)/…/begin_view(1)/…/end()`;
+  - если стандартная рамка `tab_view` внутри страницы выглядит как «панель в панели», добавить
+    отдельный лёгкий/embedded chrome-режим (без внешней заливки/рамки или без лишнего padding);
+    сначала снимаем обычный горизонтальный `tab_view`, решение — по снимку. Вложенный scroll
+    при этом уже не нужен: tab_view сам владеет скроллом страниц, внешняя страница — нет.
+- **Что сохраняется:** `g_selected_frame`, `g_selected_script`, `g_d3d_owner`, состояние
+  записи Profiler, `g_d3d_popup` (`popup_menu`) — как есть; выбранная подвкладка живёт в
+  статическом `tab_view` и переживает закрытие/открытие меню, как сейчас переживает
+  `g_show_profiler`. Если менять это поведение (сбрасывать на Scripts) — отдельное решение.
+- **Метки:** `Scripts` и `Profiler` (внутри верхней вкладки Scripts). Если повтор `Scripts`
+  покажется лишним, альтернатива — `Manage` / `Profiler`; это текст, не архитектура; по
+  умолчанию — `Scripts` / `Profiler`.
+- **Проверка сценария:** открыть Scripts → внутри выбрать Profiler → выбрать кадр/скрипт →
+  вернуться на Scripts → Rescan/drag-row → снова Profiler; при `count == 0`, при VM not running,
+  при закрытии/открытии меню. Никаких ранних выходов без `end`; `Back`-кнопки больше нет.
+- Верхнее меню **остаётся вертикальным**; горизонтальный режим не является переключением
+  всего главного меню (см. §13.3).
+
+### 13.2 Горизонтальный `tab_view`
+
+**Это опциональный режим того же `tab_view`, а не второй виджет.** Так сохраняются одна
+реализация выбора, crossfade, disabled/hover/select-каналов, keyed page ID, dynamic `set_tabs`,
+`set_label`, `set_tab_id` и инварианты `begin/begin_view/end_view/end`. Вертикальный режим
+остаётся default и пиксельно прежним для menu/sky/player/context/всех старых сцен.
+
+Эскиз API (additive, вне `begin()/end()`, как `set_rounding`):
+
+```cpp
+enum class tab_layout { vertical, horizontal };
+void set_layout(tab_layout value) noexcept; // default vertical
+float nav_height() const noexcept;          // horizontal strip height; 0 for vertical
+```
+
+`nav_width()` сохраняет смысл для вертикали. Для горизонтали он возвращает 0 (левой колонки
+нет); если горизонталь когда-либо включат для другого владельца, который считает ширину окна
+по `nav_width()` (`menu::grow_to_fit`, `menu.cxx:865`), он обязан перейти на новую
+метрику/формулу. В текущем объёме главное меню остаётся вертикальным, так что это только
+заметка на будущее. `tab_view`-вызовы без `set_layout` не меняются.
+
+Геометрия и поведение горизонтали:
+
+- **Полоса сверху, контент снизу на всю ширину.** Внешняя рамка/радиусы те же. Высота полосы —
+  `2 * nav_pad + tab_height` (при текущих метриках 6+36+6 = 48 px); под ней `##content` с
+  `m_widget_size.y - nav_h` и шириной `m_widget_size.x`. Отступы/рамка страницы и
+  `content_pad >= glow_reach` не меняются.
+- **Табы естественной ширины** слева направо: `text + 2 * tab_pad_x`, зазор `tab_gap`;
+  одинаковая высота `tab_height`, скругление `m_rounding - nav_pad` как сейчас. Длинная
+  подпись обрезается многоточием по предельному размеру (`min(доля ширины, предел)`, значение
+  подобрать по снимкам); кэш `fitted` — по ширине конкретного таба.
+- **Переполнение — горизонтальная прокрутка колесом над полосой** (без видимой полосы, как
+  сейчас вертикальная колонка). При выборе таба (клик/`set_selected_tab`) и при пересборке
+  `set_tabs` выбранный таб прокручивается в видимую область; при `set_label`/`set_tab_enabled`
+  прокрутка не сбрасывается. Горизонтальное колесо/сдвиг не должны прокручивать страницу под
+  полосой; тест — с 10+ вкладками и длинными подписями.
+- **Выбор/hover/disabled/crossfade** — те же `kit::interact`, `channel`, `m_content`,
+  `m_previous_tab`, `NoInputs` уходящей страницы. Направленный slide страниц — из Ф3; в
+  базовом горизонтальном режиме достаточно существующего crossfade.
+- **`set_tabs`/dynamic tabs** — пересчёт ширин без перехода; ключи/выбранный индекс сохраняются
+  по действующим правилам (`selected` argument). `begin_view`/`end` — та же геометрия
+  `m_page_pos/m_page_size`, `Dummy` в `end()` по новой page-size.
+- **CLI/стенд:** константы `tab_view` (`k_tab_nav_pad`, `k_tab_height`, `k_tab_gap`) по-прежнему
+  продублированы в `smoke/scenes.cxx`; при горизонтальном режиме добавить сцены, не меняя
+  старые эталоны.
+
+**Зачем именно Profiler:** горизонтальная полоса даёт внутри Scripts полноценную навигацию
+`Scripts | Profiler`, не отнимая ширину у графиков/таблиц и не вводя ещё одну вертикальную
+колонку. При малом числе вкладок (2) горизонталь компактнее и естественнее для подэкрана.
+
+### 13.3 Границы: главное меню не трогаем
+
+В этом объёме **главное меню остаётся вертикальным** — это текущая визуальная идентичность и
+меньший риск для всех существующих сцен. Горизонтальный `tab_view` — opt-in для вложенной
+пары `Scripts | Profiler` (и потенциально других компактных подэкранов).
+
+Перевод всего главного меню на горизонтальную полосу — отдельная будущая дизайн-идея, не
+условие переезда Profiler. Если её когда-либо выберут, понадобится прототип и пересъёмка:
+`menu::grow_to_fit`/`nav_width()`, минимальный и дефолтный размер окна, `menu-dynamic-tabs`,
+`menu-crossfade`, `menu-settings`, `menu-player`, `menu-offline`, docking `sky_panel` по
+`menu::window_rect`, все `menu-*`/`player-*` сцены и отдельная серия `menu-horizontal-*`.
+Сейчас это не делаем.
+
+### 13.4 Работы и приёмка
+
+1. **`tab_view` horizontal:** `set_layout`/`nav_height`; геометрия полосы/страницы; natural
+   widths/ellipsis; wheel overflow + selected reveal; `set_tabs` reuse; invariants; unit smoke
+   scenes: `tab-view-horizontal` (idle/hover/select/crossfade), `tab-view-horizontal-overflow`
+   (long labels, 10+ tabs, wheel, selected reveal), `tab-view-horizontal-dynamic`
+   (add/remove/relabel), `tab-view-horizontal-narrow`, disabled. Отдельная сцена
+   `tab-view-horizontal-nested` — горизонтальный tab_view внутри страницы вертикального
+   tab_view, ровно на остаток высоты, с проверкой отсутствия двойного скролла/лишнего
+   скроллбара. Вертикальные сцены — без изменений.
+2. **Profiler nested:** заменить `g_show_profiler`/`g_profiler_button`/`g_profiler_back_button`
+   на вложенный горизонтальный `tab_view` в `lua_ui::draw_tab` (2 таба: `Scripts`, `Profiler`);
+   вынести `draw_scripts_page()`/`draw_profiler_page()` без ранних `return`; `draw_status()`
+   сверху; `set_size(GetContentRegionAvail())`; убрать `Back`; `g_rescan_button.hovered()` вместо
+   `IsItemHovered`. Проверить: переход Scripts ↔ Profiler (crossfade, disabled/hover), `count == 0`,
+   VM not running, закрытие/открытие меню, сохранение выбранной подвкладки и кадра/скрипта,
+   Rescan/drag-row, запись/стоп, `g_d3d_popup`, отсутствие двойного скролла/скроллбара.
+   `menu::add_extra_tab`, `fixed_tab_labels`, dynamic tabs и `tw.ui` не меняются.
+3. **Главное меню:** не трогаем; все текущие `menu-*`/`player-*` сцены должны остаться
+   неизменными (кроме нового содержимого вкладки Scripts, которое не входит в smoke).
+4. **Стенд/доки:** Profiler остаётся DLL-only; сцены `tab-view-horizontal*` покрывают виджет и
+   вложенную компоновку (синтетически), а сам Profiler — ручной чек-лист владельца. Обновить
+   `lua_performance-profiler.md`, UI-гайд (`lua_profiler_ui.cxx` — вложенный `tab_view`),
+   `ui-usage-audit-2026-12-25.md`; при желании — mock-стенд/вынесение view-части.
+5. **Риски:** точная высота `GetContentRegionAvail()` и отсутствие внешнего overflow; ранние
+   `return` до `end`; «панель в панели» (лёгкий chrome-режим — по снимку); переполнение
+   горизонтальной полосы/выбранный таб; сохранение выбранной подвкладки; отсутствие
+   smoke-покрытия самого Profiler; поведение при маленькой высоте окна; метки `Scripts`/`Profiler`.
+
+---
+
+## 14. Approval modal — подтверждение включения Direct3D-скрипта
+
+Владелец указал отдельно: модальный диалог, который открывается при включении скрипта, требующего
+подтверждения (`lua_ui.cxx::draw_approval()`), сейчас выглядит недопустимо. Это самостоятельный
+пункт UI-плана (а не только строка «единый tooltip/модалка» в Ф2). Продуктовый код диалога ещё не
+меняли; в стенд добавлена его текущая baseline-сцена.
+
+### 14.1 Текущее состояние (baseline)
+
+- `draw_approval()` (`TweakerPlugin/src/lua/lua_ui.cxx:600-639`) — стоковый
+  `ImGui::OpenPopup(title)` + `BeginPopupModal(title, &open, ImGuiWindowFlags_AlwaysAutoResize)`;
+  внутри `PushTextWrapPos(420)`, `TextUnformatted(file)`, абзац-предупреждение,
+  `TextWrapped("SHA-256 %s")`, две сырые кнопки `ImGui::Button("Cancel")`/`Button("Enable")` в
+  `SameLine()`; закрытие — стоковый title bar / X и `open`.
+- Новая сцена стенда **`approval-modal`** (`TweakerPlugin/smoke/scenes.cxx`) повторяет этот код над
+  меню (фон — Skins, т.к. `smoke_test` не линкует Lua UI) и снимает `approval-modal-baseline.png`.
+  Сейчас в стенде **53 сцены / 165 PNG**, 0 failed; эталон текущего вида —
+  `Temp/ui-approval-baseline/approval-modal-baseline.png`.
+- Что видно на снимке: маленькая (~434 px) карточка на стоковом title bar'е с крошечным X; имя
+  файла, предупреждение и хэш набраны одинаково и свалены в кучу; `SHA-256` переносится посреди
+  hex-строки; две серые сырые кнопки прижаты друг к другу под текстом; нет предупреждающего
+  акцента/иконки, иерархии, скруглений/тени/материала, нормального scrim'а, focus/клавиатуры и
+  disabled-состояния. `AlwaysAutoResize` + фиксированный wrap 420 не дают диалогу нормально
+  выглядеть при длинном имени/хэше и на узком окне.
+- **Что обязано сохраниться (безопасность):** диалог открывается только при `approval_candidate`;
+  `Enable` вызывает `registry::set_enabled(prompt.id, true, prompt.hash)` только если найден тот
+  же `id` и `file`; `Cancel`/X/закрытие ничего не включают; модальность блокирует фон и
+  клики-сквозь; запрос сбрасывается при закрытии; повторное переключение снова открывает диалог.
+  Публичный Lua API/формат подтверждения не меняются.
+
+### 14.2 Целевой дизайн: «Secure confirm»
+
+Карточка — **спокойный, читаемый security-dialog**, а не крикливая «danger»-плашка; акцент на
+ясности последствий и явном выборе.
+
+- **Scrim:** единый тёмный полупрозрачный слой (например, `rgba(0,0,0,0.55)`), одинаково
+  убедительный в dark и light; фон за ним не интерактивен. Клик по scrim'у **не** закрывает и не
+  подтверждает — только явные `Cancel`/X/Esc или `Enable`.
+- **Карточка:** ширина 520–560 px (адаптивно `min(560, viewport - 48)`, с минимумом/клампом),
+  padding 24 px, `radius::window`; приподнятая непрозрачная поверхность (например,
+  `surface_raised`/`surface_soft` по палитре) + 1 px border + тень elevation E2/E3 (из Ф4, с
+  отдельным clip-слоем); по умолчанию **не** полагаемся на backdrop-blur — критичный текст должен
+  читаться и при `effects=off`. Скругление/тени — токенами темы.
+- **Шапка:** слева плитка 40–44 px со значком предупреждения (`text_warning`; нужен новый
+  моно-SVG `warning` в существующем `ui/image/svg`-пайплайне или эквивалент, пока — глиф/фигура
+  из kit), справа от неё — заголовок `Enable Direct3D script?` (Semibold 20–22 px) и
+  опциональный мелкий eyebrow вроде `SCRIPT PERMISSION`; X закрытия 28–32 px в правом верхнем
+  углу (hit-area как у окон, hover-анимация, `paint::close_button`).
+- **Содержимое:**
+  - метка `Script` + имя файла в отдельном read-only «колодце» (`surface_input`, radius 8),
+    полностью, без многоточия; длинное имя переносится по разделам/допустимым местам, а не
+    обрезается;
+  - предупреждение в 2 смысловые строки: «This script requests direct access to the Direct3D 9
+    device.» и «A script error can disrupt rendering or crash the game.»; первая — `text_primary`
+    (смысловой акцент), вторая — `text_secondary`; ширина набора ограничена (не 420 из
+    AlwaysAutoResize), межстрочный интервал 4–6 px;
+  - блок `SHA-256`: метка + небольшая кнопка `Copy` (кладёт полный хэш в буфер; без нового
+    публичного API), ниже — полный 64-символьный хэш в `surface_input`-колодце, разбитый на
+    две строки по 32 или 4 группы по 16; **хэш нельзя обрезать многоточием/скроллом**; длина
+    строки не должна ломаться посреди «слова»; проверить хэш неизвестной длины/с не-ASCII.
+- **Действия:** в правом нижнем углу, `Cancel` (нейтральная secondary, **фокус по умолчанию**) и
+  `Enable Direct3D` (warning/danger-tone, явный глагол; не просто `Enable`), высота 34–36 px,
+  зазор 10–12 px. Для тона добавить в `button` additive-вариант `tone` (default neutral —
+  существующие сцены не меняются) или отдельный danger-рецепт в `kit/paint`; новые семантические
+  токены `danger`/`text_on_danger` (или warning-пара) в dark/light, контраст ≥ 4.5:1. Hover/press
+  — существующие каналы `button`; disabled — читаемый `disabled_alpha`.
+- **Клавиатура/фокус:** при открытии фокус на `Cancel`, видимый focus-ring (если F4 вводит
+  focus-ring — использовать его); `Esc` = Cancel; X = Cancel; `Enter` не должен включать скрипт
+  «по умолчанию» (случайное нажатие не подтверждает доступ); Tab-навигация — по мере появления
+  focus-модели в Ф4, но явный клик обязателен. После закрытия фокус возвращается к переключателю
+  скрипта, если он ещё на экране.
+- **Motion (Ф3):** scrim fade + карточка fade/подъём на 4–8 px; `motion=reduced` — снап без
+  анимации; контент не «reveal-ится» по строкам; при закрытии — fade, ввод заблокирован до конца
+  жизни модалки, после — сразу доступен фон.
+- **Light-тема:** scrim тот же; тёмный текст на светлой карточке, warning/danger-токены светлой
+  палитры, тень E3, hash-well; проверить контраст; не использовать белые литералы.
+
+### 14.3 Компонент и интеграция
+
+- **Отдельный общий виджет** (рабочее имя `ui/widgets/confirm_dialog.*` или `modal_dialog.*`) в
+  `tweaker_ui`, пригодный для будущих подтверждений, а не одноразовый код в `lua_ui`. Он рисует
+  scrim/карточку/типографику через `kit::paint`/`theme`/`button`, держит `presence`-анимацию и
+  возвращает результат (`none`/`confirm`/`cancel`), не зная про Lua/реестр. `lua_ui` оставляет за
+  собой данные `approval_prompt` (`id`, `file`, `hash`) и проверку безопасности при подтверждении.
+- **Модальность:** сохранить надёжное блокирование фона через ImGui popup-стек, но **скрыть
+  стоковый chrome**: `BeginPopupModal` с `NoTitleBar | NoBackground | NoMove | NoSavedSettings`
+  (или эквивалентный full-screen overlay с явным input-gate), внутри — своя карточка/кнопки; не
+  использовать сырые `ImGui::Button`/`TextWrapped` для этого диалога. Проверить z-order над
+  меню/вложенным `tab_view`/попапами и что клик по фону не проходит. ID должен быть стабильным,
+  не зависеть от страницы/скролла; `open` только по запросу.
+- **Жизненный цикл:** запрос `g_open_approval_prompt` заменяется явным `open(...)` виджета;
+  `g_approval_prompt` можно оставить как данные. Если меню/оверлей закрывается или
+  переключается вкладка, пока модалка открыта, — pending-запрос **отменяется** (никогда не
+  включается сам), при следующем открытии меню показывается обычный Scripts, не «зависшая»
+  модалка; повторное переключение снова открывает подтверждение. `Esc` при открытой модалке
+  должен закрывать её, а не меню. Если к моменту `Enable` скрипт исчез/изменился — не включать
+  (как сейчас); можно показать inline-ошибку «Script changed — reopen the prompt» и оставить
+  диалог, либо закрыть без включения; зафиксировать решение. `k_approval_wrap_width` и raw
+  `draw_approval`-код удаляются после перевода.
+- **Интеграция с §13:** модалка вызывается из страницы Scripts (или на уровне меню после
+  `tab_view`), но визуально/модально выше вложенного `Scripts | Profiler`; её открытие из
+  Scripts-страницы не должно конфликтовать с crossfade/`begin_view`; лучше вызывать после
+  закрытия вложенного tab_view или как отдельный popup, живущий до конца кадра. `g_d3d_popup`
+  (popup_menu) и approval modal одновременно не открываются; approval закрывает/перекрывает
+  попап.
+
+### 14.4 Стенд и приёмка
+
+- **Baseline уже есть:** сцена `approval-modal` (`smoke/scenes.cxx`, 53-я; 53 сцены / 165 PNG).
+  После появления виджета заменить её raw-тело на реальный `confirm_dialog` (тот же, что в
+  `lua_ui`), сохранив baseline-снимок для before/after. Добавить кадры/сцены:
+  `approval-modal-idle` (или кадры), hover/pressed на `Cancel`/`Enable`, `approval-modal-long`
+  (длинное имя + хэш), `approval-modal-narrow`, light-тема, disabled/error (если будет),
+  reduced-motion; проверить, что `Copy` копирует полный хэш и Enter не включает.
+- **Ручная проверка в игре (обязательно):** включить D3D-скрипт → диалог; Cancel/X/Esc ничего не
+  включают и возвращают фокус; Enable включает только после `set_enabled(..., hash)`; повторное
+  включение снова показывает диалог; закрыть меню при открытом диалоге → при возврате нет
+  зависшей модалки; сменить/удалить скрипт при открытом диалоге → не включается; проверить
+  длинное имя/хэш, `effects=on|off`, light/dark, reduced motion, маленькое окно, клики по фону.
+- **Доки:** при реализации добавить `confirm_dialog` в `tweaker-plugin-widgets.md` (компонент,
+  правила focus/Esc/danger tone, сцена `approval-modal`), обновить
+  `script-manager.md`/D3D-план, если там описан старый вид диалога; `ui-usage-audit` отметить,
+  что raw modal ушла.
+- **Риски:** modal над вложенным `tab_view`/z-order; клики-сквозь; потеря `open`-флага при
+  переключении вкладок; Esc-conflict с закрытием меню; hash-wrap; shadow clip; контраст
+  danger-tone в light; изменение default-вида `button` (tone default обязан быть neutral).
